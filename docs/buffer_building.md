@@ -1,5 +1,34 @@
 # Building the initial training dataset
 
+## First-run teacher archive
+
+After approval, run this once in the Startups environment from the project root.
+
+```powershell
+python -m training.build_buffer --preset m3-v1 --seed 42
+```
+
+The output is `buffer_data/threshold_player_2_v1.sqlite3`. ThresholdPlayer2 (M3) had the highest mean points in the November evaluation. The builder checks the saved 51-player lineup, policy settings, rule source hashes and neural weights before playing. Each fresh game seats M3 and three independent uniform draws, allowing duplicates. The cutoff is 1,000 individual actions. The builder saves at least 20,000 settled focal transitions, finishing the last game in full. Outright wins enter `demo`; other settled results enter `non_demo`. Each terminal transition stores the three opponent identities and pairwise results for replay weighting. [November standings](../results/evaluations/20261108T000252Z_2448acb15f95/report.txt)
+
+The adjacent `.sqlite3.sha256` file records the checksum of the completed seed database. Verify it before using a working copy. The SQLite table `seed_provenance` contains one JSON document with the seed, source and manifest hashes, pool, software versions, game plans, partitions, and counts. Deck seeds start at `2**64` and stay below `2**65`. Training and the November evaluation draw deck seeds below `2**64`. Reserve a separate seed range for a future holdout. The same integer master seed can therefore be used without reusing those deal seeds.
+
+Capped games have no scores or archive rows. Their ordered moves and seeds are saved beside the database in `<filename>.caps/attempt_N.json`, even if the build later stops at its discard limit. The cap rate is capped games divided by all attempts. The builder refuses to overwrite a database or its diagnostic directory. Preserve this seed file and use a fresh working copy for training, since qualifying evaluations append to the training archive.
+
+### Verified M3 v1 archive, 9 December 2026
+
+The [seed archive](../buffer_data/threshold_player_2_v1.sqlite3) contains exactly 20,000 focal transitions from 812 attempted games. All 812 settled. The longest game used 158 of the 1,000 allowed actions. The build used master seed 42 and CPU inference with `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`. All 51 saved opponents appeared.
+
+| Partition | Settled games | Transitions |
+| --- | ---: | ---: |
+| `demo` (outright M3 wins) | 366 | 9,336 |
+| `non_demo` (other finishes) | 446 | 10,664 |
+
+SQLite integrity checks passed. Reading every transition confirmed complete trajectories. All 812 terminal rewards and their three opponent outcomes agreed with the recorded settled balances and seats. The cap rate was 0/812, with zero capped transitions. All 812 deal plans reproduced from the master seed, and their deck seeds had zero overlaps with the 500,000 November evaluation records.
+
+The verified SHA-256 is `0036c3f83ce093c9f9c4480b7b29bde3bcd7a76f84e5d4e041f4cfeca42a3391`. Use it to verify the working copy when the pilot is approved. [Saved checksum](../buffer_data/threshold_player_2_v1.sqlite3.sha256)
+
+## Original RankingPlayer15 entry point
+
 Run from the repository root:
 
 ```powershell
@@ -12,8 +41,7 @@ training record that connects one of that player's decisions to their next
 decision, or to the end of the game. The designated player is called the
 **focal player** below.
 
-Every saved trajectory has an ending, either normal settlement or the action
-cap, so the final total can exceed 20,000. The command
+Every saved trajectory ends in normal settlement, so the final total can exceed 20,000. The command
 never overwrites an existing output file. It needs no additional dependencies.
 
 For a small experiment or a dataset with a different filename:
@@ -27,18 +55,17 @@ seat equally likely. Each of the three opponents is also chosen independently,
 with every strategy in `RULE_BASED_OPPONENTS` equally likely. This is the same
 pool used by the command-line interface (CLI). Sampling is **with replacement**:
 the same strategy can be chosen more than once, including RankingPlayer15.
-Each seat gets a new controller object. Only the focal player's actions are
-recorded.
+Each seat gets a new controller object. Only the focal player contributes replay transitions. Cutoff diagnostics include all four seats.
 
 ## Division of responsibilities
 
 | Module | Responsibility |
 | --- | --- |
 | `training/transitions.py` | `Transition` validates and holds one training record. `TransitionBuilder` connects a player's consecutive decisions and completes their last action when the game ends. Neither runs a game loop nor accesses disk. |
-| `training/rewards.py` | `get_episode_outcome(scores, player_id)` supplies ordinary placement rewards. `TIMEOUT_REWARD` supplies `-1` when the action cap ends an episode. |
+| `training/rewards.py` | `get_episode_outcome(scores, player_id)` supplies ordinary placement rewards. A cutoff has no learning reward. |
 | `training/episodes.py` | `create_episode(focal_factory, ...)` creates the players and game. `collect_episode(episode, ...)` adds recording only around the focal controller and runs `game_loop.run_game`. The factory can also create a neural player. |
 | `training/dataset.py` | `TransitionDataset.add_episode`, `save_dataset`, and `iter_transitions` assign complete games to partitions (separate groups), save them, and validate them when loading. A game's sequence of transitions is called its trajectory. |
-| `training/build_buffer.py` | `build_dataset` chooses RankingPlayer15, collects at least the requested number of transitions, and saves them. `main` handles CLI options and progress messages. |
+| `training/build_buffer.py` | `build_dataset` chooses the preset teacher, collects at least the requested number of transitions, and saves them. `main` handles CLI options and progress messages. |
 
 This script builds the **dataset saved on disk**. Training uses separate replay
 buffers: pools of past transitions held in memory for repeated sampling. These
@@ -64,8 +91,8 @@ fields, which cannot be changed after construction:
 | --- | --- |
 | `state` (`s`) | Focal player's current observation encoded as 332 float32 (32-bit floating-point) values. |
 | `action_id` (`a`) | Selected action, integer 0–40, using `ActionCodec` version 1. |
-| `reward` (`r`) | Zero except for the final focal action, which receives placement points or timeout reward `-1`. |
-| `next_state` (`s'`) | Same player's next decision observation, their settled terminal observation, or their last visible state at timeout. |
+| `reward` (`r`) | Zero except for the final focal action, which receives placement points. |
+| `next_state` (`s'`) | Same player's next decision observation, or their settled terminal observation. |
 | `done` (`d`) | Whether this transition ends the episode. |
 | `mask` (`m`) | 41 true/false values showing which actions are legal; the selected action must be enabled. |
 | `next_mask` (`m'`) | Legal actions at the next decision; all false when the game ends. |
@@ -87,8 +114,7 @@ must wait for what actually happens:
 4. If the game ends first, complete whichever focal action is still pending
    with that player's **settled terminal observation**, final reward, `done=True`
    and an all-false next mask. This also applies when their own play ends the game.
-   If the action cap ends the episode instead, use the last actual observation
-   and reward `-1`, with the same terminal flag and empty next mask.
+   If the game is still live at the cap, discard the staged trajectory.
 
 `TransitionBuilder.begin_action` returns the previous completed transition, or
 `None` for the first decision. `complete_pending` can complete the previous
@@ -99,8 +125,7 @@ capped episode. `reset` clears any pending work.
 Observation callbacks still notify the underlying player after every step,
 but do not create extra transitions. An optional async callback,
 `collect_episode(..., on_transition=...)`, receives each completed transition
-exactly once: before the next focal choice, after final score settlement, or at
-the timeout ending.
+exactly once: before the next focal choice, or after final score settlement.
 By default, the collector does no learning and adds nothing to replay buffers.
 Hidden cards and the Simulator's complete snapshots never enter the collector.
 
@@ -117,11 +142,7 @@ Final balances determine rank. First through fourth receive **1.5, 0.5, -0.5,
 For example, two tied for first receive 1 each, tied middle players receive 0,
 and a four-way tie gives everyone 0. Negative final balances are valid inputs.
 
-When the action cap ends a game, every player instead receives reward **`-1`**
-and no one wins outright. These are reward points, not coin balances. Ordinary
-placement rewards sum to zero across four players; timeout rewards sum to `-4`.
-Replay stores one focal player's experience and does not require a zero-sum
-outcome. Only the focal player's trajectory is saved for each collected game.
+At the action cap an unfinished game has no winner, placement or learning reward.
 
 - **`demo`**: records selected as high-quality demonstrations. Only this
   partition supplies the demonstration buffer `B_demo`.
@@ -138,8 +159,7 @@ model-training games.
 The labels say whether records can be used as demonstrations; they do not mean
 "win" and "loss". The initial RankingPlayer15 builder puts only its outright
 wins in `demo`: its final balance must be strictly greater than every opponent's,
-giving a terminal reward of 1.5. Its other games, including tied first and
-timeouts, go into
+giving a terminal reward of 1.5. Its other settled games, including tied first, go into
 `non_demo`. This rule is in `build_buffer.py`. The dataset and loader do not use
 rewards to decide whether records are demonstrations. The existing 20,000
 transitions keep their original assignments: 8,350 `demo` and 11,650 `non_demo`.
@@ -171,8 +191,7 @@ values throughout **[-1.5, 1.5]**.
 Metadata records only compatibility details for the format, encoder, action
 codec, byte order and reward scheme. It does not track experiments.
 
-New archives use reward scheme `placement_points_with_timeout_v2`, which adds
-the `-1` timeout outcome. The loader also accepts older `placement_points_v1`
+New archives use reward scheme `placement_points_with_timeout_v2`, for compatibility with historical files containing timeout penalties. The current builder saves only settled games. The loader also accepts older `placement_points_v1`
 archives. Appending new evaluation experience to one of those archives upgrades
 its reward-scheme header in the same transaction; historical rows are not
 changed. Use the updated code to read the new header. The transition tables,
@@ -210,17 +229,7 @@ buffer capacity, stores them in first-in, first-out (FIFO) order, and samples
 small random training batches (minibatches). `iter_transitions(path)` still
 visits both tables for inspection.
 
-By default, a game may run for up to 10,000 Simulator actions. A game that ends
-normally on the last allowed action keeps its normal reward. Otherwise the
-episode ends with `-1`, and its nonempty focal trajectory is saved in `non_demo`.
-Use `--max-actions` to change the limit.
-
-With a very small cap, the focal player might never get a decision. Such an
-episode has an outcome but no focal transitions, so the builder skips it. After
-100 skipped empty episodes, it stops without writing a dataset; this prevents
-a build from retrying forever without collecting data. The existing
-`--max-discarded-games` option controls this allowance. Controller errors are
-raised to the caller rather than silently discarding the game.
+The original preset defaults to 10,000 actions and accepts `--max-actions`. The M3 v1 preset fixes it at 1,000. Settlement on the last allowed action counts. Other attempts at the limit are discarded even if the focal player made several moves. The builder stops after `--max-discarded-games` discarded attempts (default 100); diagnostic traces remain available. Controller errors propagate.
 
 ## Verification
 
@@ -232,7 +241,7 @@ python -B -m unittest discover -s tests
 Tests cover the actual take/play/next-turn boundaries, games ending on the
 focal player's or an opponent's action, protection of private player views,
 callbacks, sampling with replacement, ties, fractional rewards, keeping whole
-games when the requested count is exceeded, timeout rewards and empty focal
+games when the requested count is exceeded, cap exclusion and empty focal
 episodes, format checks,
 saving and loading exact values, winning model games in `non_demo`, and a real
 CLI collection with a fixed seed.

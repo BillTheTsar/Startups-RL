@@ -102,16 +102,24 @@ class ModelSpec:
         return "custom rule-based policy"
 
 
+def opponent_id(opponent: OpponentSpec | ModelSpec) -> str:
+    """Return the same permanent ID for registry and catalogue factories."""
+    if isinstance(opponent, ModelSpec):
+        return opponent.model_id
+    if opponent.weights is not None:
+        return opponent.name.removeprefix("Ranking (").removesuffix(")")
+    return opponent.name
+
+
 def as_model_spec(opponent: OpponentSpec | ModelSpec) -> ModelSpec:
     """Adapt a legacy registry entry without changing its factory or player label."""
     if isinstance(opponent, ModelSpec):
         return opponent
     if not isinstance(opponent, OpponentSpec):
         raise ValueError("opponents must contain OpponentSpec or ModelSpec entries")
-    model_id = opponent.name
+    model_id = opponent_id(opponent)
     config = {"class": f"{opponent.player_class.__module__}.{opponent.player_class.__qualname__}"}
     if opponent.weights is not None:
-        model_id = opponent.name.removeprefix("Ranking (").removesuffix(")")
         config["weights"] = _weight_json(asdict(opponent.weights))
     if opponent.parameters is not None:
         config["parameters"] = asdict(opponent.parameters)

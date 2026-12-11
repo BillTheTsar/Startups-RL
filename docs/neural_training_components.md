@@ -157,20 +157,18 @@ Defaults:
 | Demo / non-demo capacities | 20,000 / 40,000 transitions |
 | Batch | 16 demo + 16 non-demo |
 | PyTorch CPU threads | 1; configurable with `cpu_threads` |
-| Evaluation | 200 fresh games every 200 training games |
+| Evaluation | 1,000 fresh attempts every 200 training games by default, or every 400 with the soft-minimum preset |
 | Promotion qualification | Evaluation mean strictly greater than 0.45 |
 | Opponent pool | Fixed; use `opponent_pool_mode="growing"` for automatic admissions |
-| Growing-pool admission | Evaluation mean strictly greater than 0.6, including `-1` rewards for capped games |
+| Growing-pool admission | Evaluation mean strictly greater than 0.6, using the historical adjusted mean with a `-1` entry per cap |
 | Archive refresh | Replace both RAM buffers every 5,000 completed training games |
 | Latest recovery save | Every 200 training games, regardless of performance |
 | Game cap | 10,000 actions |
-| Timeout reward | `-1` for every player; the episode counts and can supply `non_demo` experience |
+| Unfinished game | Counts as an attempt. No placement, training reward or replay rows. |
 
 `config.epsilon_for_game(completed_games)` decreases epsilon in a straight line
 between the configured endpoints and keeps the result within those limits.
-Capped training episodes count toward this schedule. Their final reward is `-1`
-and their trajectories enter `non_demo`; evaluation includes the same penalty
-in its mean. The encoder still has 332 inputs, with no remaining-action counter.
+Capped attempts count toward this schedule. Their moves are available for diagnosis. Evaluation reports both the mean over settled games and the historical timeout-adjusted mean.
 The versioned `to_dict`/`from_dict` format includes encoder and action-codec
 metadata so future checkpoint loaders can check compatibility. Configuration
 does not create an optimizer or choose a hardware device; `DQNLearner` does both.
@@ -216,7 +214,7 @@ their earlier behavior. Exact resume also leaves these features disabled for
 runs saved before their scheduling was implemented, even if the saved settings
 already contained the new fields. Complete version-1 and version-2 records load
 with `cpu_threads=1`. All version-1 through version-3 records load with
-`algorithm="dqn"`; saving writes version 6. Loading does not rewrite the original
+`algorithm="dqn"`; saving writes version 8. Loading does not rewrite the original
 files. A new continuation can explicitly select Double DQN, growing pools or
 refreshes while preserving its inherited learning state.
 See the [training guide](training.md#train-with-a-growing-opponent-pool)
@@ -234,7 +232,7 @@ from training.replay import load_initial_buffers
 config = TrainingConfig(seed=42)
 buffers = load_initial_buffers("buffer_data/ranking_player_15.sqlite3", config)
 batch = buffers.sample_array_batch()  # ArrayBatch: 16 demo, then 16 non_demo.
-# Later, after an ordinary model game ends normally or at its action cap:
+# Later, after an ordinary model game settles:
 # buffers.non_demo.extend(episode.transitions)  # Includes wins.
 ```
 

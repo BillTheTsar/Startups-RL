@@ -39,14 +39,19 @@ def _load_catalog(reference: str) -> tuple[ModelSpec, ...]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["heldout"]:
+        from heldout_evaluation import main as heldout_main
+        return heldout_main(argv[1:])
     parser = argparse.ArgumentParser(description="Evaluate four distinct automated players per game.")
     parser.add_argument("--games", type=int, help="total number of games (required unless listing models or rebuilding reports)")
+    parser.add_argument("--evaluation-workers", type=int, default=1, help="maximum games running at once (default: 1)")
     parser.add_argument("--models", nargs="+", metavar="ID", help="at least four distinct IDs; defaults to the whole catalog")
     parser.add_argument("--list-models", action="store_true", help="list available model IDs and exit")
     catalogs = parser.add_mutually_exclusive_group()
     catalogs.add_argument("--catalog", metavar="MODULE:ATTRIBUTE", help="custom sequence of ModelSpec entries, replacing the built-in catalog")
     catalogs.add_argument("--catalog-file", metavar="JSON", help="JSON file selecting rule-based and exported neural models")
-    parser.add_argument("--opponent-device", help="neural model device for --catalog-file: cpu (default), auto, cuda, or cuda:<index>")
+    parser.add_argument("--opponent-device", help="neural device for --catalog-file: cpu, auto, cuda, or cuda:<index> (default: cpu for serial, auto for parallel)")
     parser.add_argument("--seed", type=int, help="master seed; generated and printed if omitted")
     parser.add_argument("--max-actions", type=int, default=DEFAULT_MAX_ACTIONS, help="per-game action limit (default: %(default)s)")
     parser.add_argument("--progress-every", type=int, default=100, help="report every N completed games to stderr; 0 disables (default: %(default)s)")
@@ -71,7 +76,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.opponent_device is not None and args.catalog_file is None:
             raise ValueError("--opponent-device requires --catalog-file")
         if args.catalog_file:
-            catalog = load_pool(args.catalog_file, device=args.opponent_device or "cpu")
+            catalog = load_pool(args.catalog_file, device=args.opponent_device or ("auto" if args.evaluation_workers > 1 else "cpu"))
         else:
             catalog = _load_catalog(args.catalog) if args.catalog else builtin_models()
         if any(not isinstance(spec, ModelSpec) for spec in catalog):
@@ -85,8 +90,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.games is None or args.games <= 0:
             raise ValueError("--games must be a positive integer")
-        if args.max_actions <= 0 or args.progress_every < 0:
-            raise ValueError("--max-actions must be positive and --progress-every must be nonnegative")
+        if args.max_actions <= 0 or args.evaluation_workers <= 0 or args.progress_every < 0:
+            raise ValueError("--max-actions and --evaluation-workers must be positive and --progress-every must be nonnegative")
         selected_ids = tuple(available) if args.models is None else tuple(args.models)
         unknown = [model_id for model_id in selected_ids if model_id not in available]
         if unknown:
@@ -108,15 +113,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if archive is not None:
             archive.check()
 
+    completed = 0
+
     def progress(record: GameRecord) -> None:
+        nonlocal completed
         archive.append(record)
-        if args.progress_every and (record.plan.game_number % args.progress_every == 0 or record.plan.game_number == args.games):
-            print(f"Completed {record.plan.game_number}/{args.games} games", file=sys.stderr, flush=True)
+        completed += 1
+        if args.progress_every and (completed % args.progress_every == 0 or completed == args.games):
+            print(f"Completed {completed}/{args.games} games", file=sys.stderr, flush=True)
 
     status, details, exit_code = "completed", None, 0
     try:
         asyncio.run(evaluate(models, args.games, seed=seed, max_actions=args.max_actions,
-                             on_game=progress, on_start=start, check_status=check_storage))
+                             evaluation_workers=args.evaluation_workers, on_game=progress,
+                             evaluation_device=args.opponent_device or "auto",
+                             on_start=start, check_status=check_storage))
     except EvaluationGameError as error:
         print(str(error), file=sys.stderr)
         status, details, exit_code = "failed", {"message": str(error), "game_plan": asdict(error.plan)}, 1

@@ -35,8 +35,7 @@ exactly once:
    transition waits through the other players' turns; opponent decisions do not
    produce additional focal transitions or model training updates.
 4. When the game ends normally, final score settlement supplies the last reward
-   and observation. At the action cap, the reward is instead `-1` and the last
-   actual observation is used. In either case, the terminal callback runs once,
+   and observation. The terminal callback runs once,
    with `done=True` and an all-false next mask. It also runs when the final reward
    is zero or an opponent's action ended the episode.
 
@@ -45,7 +44,7 @@ sequence, called a trajectory, in `EpisodeResult`. It does not change replay
 buffers (pools of past transitions used for training) or decide which records
 are demonstrations. During an ordinary training game, the callback samples
 **existing** replay entries. After collection succeeds, the caller appends the
-whole new trajectory to `non_demo`, including wins and capped games.
+whole new trajectory to `non_demo`, including wins, after normal settlement.
 
 `TransitionBuilder.complete_pending(observation, mask)` makes this order
 possible. It completes and clears the previous action without recording a new
@@ -56,19 +55,7 @@ Controllers still receive observation notifications as before. Those
 notifications are separate from the training callback and do not create
 transitions themselves.
 
-If the game is still unfinished at its action limit, collection ends with an
-explicit timeout outcome. `TransitionBuilder.finish_timeout` closes the pending
-action with reward `-1`, `done=True` and an all-false next mask. The final callback
-runs, then the caller receives the trajectory with `EpisodeResult.capped=True`.
-The final state preserves the actual visible board; it can still have a take or
-play phase. There is no score settlement or hidden-card reveal, and `game_result`
-is `None`. The separate `done` flag makes the DQN target terminal.
-
-If the focal player never acted before a very small cap, there is no pending
-transition and no callback for it. The episode still has its timeout outcome.
-A game that finishes normally on the last allowed action keeps its normal
-reward. Callback and controller errors propagate; they are not converted to
-timeout penalties or silently retried.
+At an unfinished cutoff the builder discards its pending choice and the collector returns an empty trajectory. There is no terminal target or final callback. Earlier callbacks have already trained on older replay entries. The live board and diagnostic moves remain available. Natural settlement on the last allowed action still supplies the normal terminal reward.
 
 The callback can be any callable that returns an awaitable (a value that can be
 used with `await`), including an async function. A value that cannot be called is

@@ -2,8 +2,8 @@
 
 Sample four distinct model IDs uniformly into seats, then sample the starter
 uniformly. Award 1.5, 0.5, -0.5, -1.5 points, averaging occupied places on ties.
-At the action limit, an unfinished game awards -1 to every player, with no
-placement or pairwise result. Its actual coin balances are not settled.
+An unfinished game enters the historical adjusted mean at -1 per seat. It has
+no placement or pairwise result. Its actual coin balances are not settled.
 Only normalized head-to-head results are exposed; encounter counts and net
 results are internal sufficient statistics. No files are written here.
 """
@@ -118,6 +118,7 @@ class GameRecord:
     scores: tuple[int, ...]
     action_count: int
     capped: bool = False
+    moves: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,11 @@ class Statistics:
     @property
     def mean_points(self) -> float | None:
         return self.total_points / self.appearances if self.appearances else None
+
+    @property
+    def settled_mean_points(self) -> float | None:
+        settled = self.appearances - self.capped_games
+        return (self.total_points - TIMEOUT_POINTS * self.capped_games) / settled if settled else None
 
     @property
     def outright_win_rate(self) -> float | None:
@@ -232,9 +238,12 @@ class EvaluationAccumulator:
             raise ValueError("starting_player_id must be an integer from 1 through 4")
         if type(record.capped) is not bool:
             raise ValueError("capped must be a boolean")
-        placements = score_placements(record.scores)  # Validate diagnostic balances too.
         if record.capped:
+            if len(record.scores) != 4 or any(type(score) is not int for score in record.scores):
+                raise ValueError("a capped record requires four integer balances")
             placements = (Placement(TIMEOUT_POINTS, False, (Fraction(0),) * 4),) * 4
+        else:
+            placements = score_placements(record.scores)
         indices = tuple(self._indices[model_id] for model_id in plan.model_ids)
         for seat, (index, placement) in enumerate(zip(indices, placements), start=1):
             self._overall[index].add(placement, capped=record.capped)
@@ -265,12 +274,14 @@ class EvaluationAccumulator:
         return EvaluationResult(manifest, self.completed_games, models, tuple(map(tuple, matrix)), self.capped_games)
 
 
-def create_manifest(models: Sequence[ModelSpec], num_games: int, seed: int, max_actions: int) -> dict[str, object]:
+def create_manifest(models: Sequence[ModelSpec], num_games: int, seed: int, max_actions: int,
+                    *, evaluation_workers: int = 1) -> dict[str, object]:
     """Snapshot settings and local source hashes; return data without writing files."""
     root = Path(__file__).resolve().parent
     sources = sorted((*root.glob("*.py"), *(root / "players").rglob("*.py")))
     return {
         "evaluation_version": EVALUATION_VERSION,
+        "evaluation_workers": evaluation_workers,
         "action_codec_version": ActionCodec.VERSION,
         "python_version": sys.version.split()[0],
         "seed": seed,
@@ -311,14 +322,67 @@ class _ActionLimitReached(Exception):
     """Private game-loop stop signal, handled as a scored timeout by evaluate."""
 
 
+async def _play_game(plan, specifications, max_actions, check_status=None):
+    from game_loop import run_game
+    from players.base import Player
+
+    actions = 0
+    moves = []
+
+    async def observe(step: GameStep) -> None:
+        nonlocal actions
+        actions += 1
+        moves.append((step.player_id, ActionCodec.encode(step.action)))
+        if check_status is not None:
+            check_status()
+        if actions >= max_actions and step.after.phase != "finished":
+            raise _ActionLimitReached()
+
+    simulator = Simulator(seed=plan.deck_seed, starting_player_id=plan.starting_player_id)
+    players = []
+    for player_id, model_id, player_seed in zip(Simulator.PLAYER_IDS, plan.model_ids, plan.player_seeds):
+        spec = specifications[model_id]
+        player = spec.factory(player_id, seed=player_seed)
+        if (not isinstance(player, Player) or type(player.player_id) is not int
+                or player.player_id != player_id or player.kind != spec.kind):
+            raise ValueError(f"factory for {model_id!r} returned a player with the wrong type, seat, or kind")
+        players.append(player)
+    try:
+        game_result = await run_game(simulator, players, on_step=observe)
+    except _ActionLimitReached:
+        # Keep public balances for diagnostics. Do not reveal hands,
+        # settle companies, or pretend the Simulator finished normally.
+        view = simulator.get_observation(1)
+        balances = {player.player_id: player.coins for player in view.players}
+        record = GameRecord(plan, tuple(balances[pid] for pid in Simulator.PLAYER_IDS),
+                            actions, capped=True, moves=tuple(moves))
+    else:
+        scores = dict(game_result.scores)
+        record = GameRecord(plan, tuple(scores[pid] for pid in Simulator.PLAYER_IDS), actions)
+    return record
+
+
+def _initialize_games(packed, max_actions):
+    from functools import partial
+    from evaluation_workers import check_worker_stop, unpack_opponents
+
+    models = unpack_opponents(packed)
+    if any(kind == "artifact" for kind, _ in packed):
+        import torch
+        torch.set_num_threads(1)
+    return partial(_play_game, specifications={model.model_id: model for model in models},
+                   max_actions=max_actions, check_status=check_worker_stop)
+
+
 async def evaluate(
     models: Sequence[ModelSpec], num_games: int, *, seed: int | None = None,
-    max_actions: int = DEFAULT_MAX_ACTIONS,
+    max_actions: int = DEFAULT_MAX_ACTIONS, evaluation_workers: int = 1,
+    evaluation_device: str = "auto",
     on_game: Callable[[GameRecord], None] | None = None,
     on_start: Callable[[dict[str, object]], None] | None = None,
     check_status: Callable[[], None] | None = None,
 ) -> EvaluationResult:
-    """Run games sequentially through game_loop, with fresh players and simulators.
+    """Run independent seeded games through game_loop, with fresh players and simulators.
 
     A master RNG generates game seeds; each game has separate setup, deck, and
     player streams. Reset is owned by game_loop and does not reseed controllers.
@@ -328,15 +392,15 @@ async def evaluate(
     the failed game. Cancellation propagates.
     The synchronous on_game callback runs once after each result is aggregated;
     callback errors propagate directly. on_start receives the manifest before
-    any game is constructed. check_status runs before each game and after each
-    action so a background storage error can stop play promptly. The runner
+    any game is constructed. Serial evaluation checks storage after each action.
+    Parallel evaluation checks in the coordinator while games run. The runner
     retains no per-game records. Player modules are loaded only when playing,
     allowing reports to be rebuilt without importing policy implementations.
     """
-    from game_loop import run_game
-    from players.base import Player
+    from evaluation_workers import pack_opponents, parallel_device, run_parallel
 
     models = validate_models(models)
+    _positive_integer(evaluation_workers, "evaluation_workers")
     _positive_integer(num_games, "num_games")
     _positive_integer(max_actions, "max_actions")
     if seed is not None and type(seed) is not int:
@@ -345,53 +409,44 @@ async def evaluate(
         if callback is not None and not callable(callback):
             raise ValueError(f"{name} must be callable or None")
     seed = randbits(64) if seed is None else seed
-    manifest = create_manifest(models, num_games, seed, max_actions)
+    manifest = create_manifest(models, num_games, seed, max_actions, evaluation_workers=evaluation_workers)
+    networks = {}
+    packed = None
+    if evaluation_workers > 1:
+        device = parallel_device(evaluation_device) if any(m.kind == "neural" for m in models) else "cpu"
+        packed = pack_opponents(models, device, networks)
+        manifest["evaluation_device"] = device
     if on_start is not None:
         on_start(manifest)
     specifications = {model.model_id: model for model in models}
     totals = EvaluationAccumulator(tuple(specifications))
     rng = Random(seed)
-    for number in range(1, num_games + 1):
-        if check_status is not None:
-            check_status()
-        plan = make_game_plan(totals.model_ids, number, rng.getrandbits(64))
-        actions = 0
+    plans = (make_game_plan(totals.model_ids, number, rng.getrandbits(64))
+             for number in range(1, num_games + 1))
 
-        async def observe(step: GameStep) -> None:
-            nonlocal actions
-            actions += 1
-            if check_status is not None:
-                check_status()
-            if actions >= max_actions and step.after.phase != "finished":
-                raise _ActionLimitReached()
-
-        try:
-            simulator = Simulator(seed=plan.deck_seed, starting_player_id=plan.starting_player_id)
-            players = []
-            for player_id, model_id, player_seed in zip(Simulator.PLAYER_IDS, plan.model_ids, plan.player_seeds):
-                spec = specifications[model_id]
-                player = spec.factory(player_id, seed=player_seed)
-                if (not isinstance(player, Player) or type(player.player_id) is not int
-                        or player.player_id != player_id or player.kind != spec.kind):
-                    raise ValueError(f"factory for {model_id!r} returned a player with the wrong type, seat, or kind")
-                players.append(player)
-            try:
-                game_result = await run_game(simulator, players, on_step=observe)
-            except _ActionLimitReached:
-                # Keep public balances for diagnostics. Do not reveal hands,
-                # settle companies, or pretend the Simulator finished normally.
-                view = simulator.get_observation(1)
-                balances = {player.player_id: player.coins for player in view.players}
-                record = GameRecord(plan, tuple(balances[pid] for pid in Simulator.PLAYER_IDS),
-                                    actions, capped=True)
-            else:
-                scores = dict(game_result.scores)
-                record = GameRecord(plan, tuple(scores[pid] for pid in Simulator.PLAYER_IDS), actions)
-            totals.add(record)
-        except Exception as error:
-            raise EvaluationGameError(plan, totals.result(manifest), error) from error
+    def record_game(record):
+        totals.add(record)
         if on_game is not None:
             on_game(record)
-        # Built-in synchronous policies otherwise never yield to the event loop.
-        await asyncio.sleep(0)
+
+    if packed is None:
+        for plan in plans:
+            if check_status is not None:
+                check_status()
+            try:
+                record = await _play_game(plan, specifications, max_actions, check_status)
+            except Exception as error:
+                raise EvaluationGameError(plan, totals.result(manifest), error) from error
+            record_game(record)
+            await asyncio.sleep(0)
+    else:
+        def receive(plan, future):
+            try:
+                record = future.result()
+            except Exception as error:
+                raise EvaluationGameError(plan, totals.result(manifest), error) from error
+            record_game(record)
+
+        await run_parallel(plans, min(evaluation_workers, num_games), _initialize_games,
+                           (packed, max_actions), receive, networks=networks, check_status=check_status)
     return totals.result(manifest)

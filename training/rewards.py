@@ -1,4 +1,4 @@
-"""Translate normal settlement or an action-limit ending into learning rewards."""
+"""Translate settled scores into learning rewards and mark unfinished attempts."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -8,24 +8,33 @@ from simulator import PlayerId
 
 
 REWARD_SCHEME = "placement_points_with_timeout_v2"
+SOFTMIN_REWARD_SCHEME = "softmin_head_to_head_v1"
+OpponentOutcomes = tuple[tuple[str, int], ...]
+
+
+def checked_outcomes(values) -> OpponentOutcomes:
+    """Return the three seat comparisons as immutable, validated pairs."""
+    if not isinstance(values, (tuple, list)) or len(values) != 3:
+        raise ValueError("a settled result requires three opponent outcomes")
+    for pair in values:
+        if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                or not isinstance(pair[0], str) or not pair[0].strip()
+                or type(pair[1]) is not int or pair[1] not in (-1, 0, 1)):
+            raise ValueError("invalid opponent ID or head-to-head result")
+    return tuple((key, result) for key, result in values)
 
 
 @dataclass(frozen=True)
 class EpisodeOutcome:
-    """Learning reward and outright-win status for a normal or capped ending.
+    """Placement reward after settlement. An unfinished game has no reward."""
 
-    Normal endings use placement points. Every seat receives TIMEOUT_REWARD at
-    an unfinished action-limit ending, and none counts as an outright winner.
-    These rewards are separate from the simulator's integer coin balances.
-    """
-
-    reward: float
+    reward: float | None
     outright_win: bool
 
 
 def get_timeout_outcome() -> EpisodeOutcome:
-    """Return the same -1 reward and no outright win for any timed-out seat."""
-    return EpisodeOutcome(TIMEOUT_REWARD, False)
+    """A cutoff has no placement or winner."""
+    return EpisodeOutcome(None, False)
 
 
 def get_episode_outcome(scores: Mapping[PlayerId, int], player_id: PlayerId) -> EpisodeOutcome:

@@ -12,6 +12,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from fractions import Fraction
 import hashlib
+from itertools import chain
 import json
 from math import isfinite
 import os
@@ -24,15 +25,16 @@ from uuid import uuid4
 import torch
 
 from players.neural import FlatObservationEncoder, NeuralPlayer
-from players.catalogue import DEFAULT_WEIGHTS_ROOT, ModelSpec, load_pool, restore_pool, snapshot_pool
+from players.catalogue import DEFAULT_WEIGHTS_ROOT, ModelSpec, load_pool, opponent_id, restore_pool, snapshot_pool
 from players.rule_based.registry import OpponentSpec, RULE_BASED_OPPONENTS
 
 from .archive import append_evaluation_block, get_evaluation_block
 from .checkpoints import load_recovery, save_best, save_recovery
 from .config import TrainingConfig
 from .dqn import DQNLearner
-from .episodes import collect_episode, create_episode
+from .episodes import collect_episode, create_episode, make_episode_plan
 from .evaluation import EvaluationSummary, evaluate_checkpoint
+from .matchups import MatchupWeights, burst_decision, pooled_matchup_scores, summarize_matchups, training_epsilon
 from .opponent_pool import OpponentPool
 from .q_monitor import collect_q_monitor, monitoring_seed, validate_q_monitor
 from .replay import load_initial_buffers
@@ -183,7 +185,7 @@ class TrainingRun:
         rng = Random(config.seed)
         state = {
             "version": 3, "run_id": run_id, "archive_path": str(archive_path),
-            "reward_scheme": REWARD_SCHEME, "reward_scheme_start_game": 0,
+            "reward_scheme": config.training_reward_scheme, "reward_scheme_start_game": 0,
             "weights_root": str(Path(weights_root).resolve()),
             "admissions": [], "refreshes": [], "last_refresh_game": 0,
             "opponents": opponent_signature, "completed_games": 0,
@@ -204,7 +206,9 @@ class TrainingRun:
         return instance
 
     @classmethod
+    @restore_cpu_threads_on_error
     def resume(cls, checkpoint_path, *, device=None, cpu_threads=None, opponents=None, opponent_device="cpu",
+               evaluation_games: int | None = None, disable_replay_refresh: bool = False,
                progress: ProgressCallback | None = None):
         """Restore networks, optimizer, FIFO replay, RNG streams and schedule.
 
@@ -216,10 +220,30 @@ class TrainingRun:
         A changed device is permitted, without promising cross-device bitwise
         reproducibility. Pending evaluation commits are reconciled by run().
         cpu_threads may override this process's saved PyTorch CPU thread count;
-        it does not restart any learning schedule.
+        it does not restart any learning schedule. An explicit evaluation_games
+        changes the sample size of future blocks once any due evaluation is committed.
+        disable_replay_refresh ends periodic archive replacement after the saved
+        game. Earlier refresh records retain their original interval for validation.
         """
-        return cls._restore_checkpoint(checkpoint_path, device=device, cpu_threads=cpu_threads, opponents=opponents,
-                                       opponent_device=opponent_device, progress=progress)
+        run = cls._restore_checkpoint(checkpoint_path, device=device, cpu_threads=cpu_threads, opponents=opponents,
+                                      opponent_device=opponent_device, progress=progress)
+        if evaluation_games is not None:
+            settings = replace(run.config, evaluation_games=evaluation_games)
+            if settings.evaluation_games != run.config.evaluation_games and run._evaluation_due():
+                boundary = run.state["completed_games"]
+                raise ValueError(f"Finish the pending evaluation with --until-games {boundary} "
+                                 "at its saved size, then resume with --evaluation-games.")
+            run.learner.config = settings
+        interval = run.config.replay_refresh_interval_games
+        if disable_replay_refresh and interval is not None:
+            game = run.state["completed_games"]
+            if run._refresh_due():
+                raise ValueError(f"Finish the pending refresh with --until-games {game} "
+                                 "before using --disable-replay-refresh.")
+            run.state["refresh_disabled"] = {"after_game": game, "previous_interval_games": interval}
+            run.learner.config = replace(run.config, replay_refresh_interval_games=None)
+            cls._validate_extension(run.state, run.config)
+        return run
 
     @classmethod
     @restore_cpu_threads_on_error
@@ -247,6 +271,12 @@ class TrainingRun:
         expected = required if version == 1 else required | extension
         if version == 3:
             expected |= {"reward_scheme", "reward_scheme_start_game"}
+            if "refresh_disabled" in state:
+                expected.add("refresh_disabled")
+            if "comparison_id" in state:
+                if not isinstance(state["comparison_id"], str) or not state["comparison_id"]:
+                    raise ValueError("invalid comparison identifier")
+                expected.add("comparison_id")
         if type(version) is not int or version not in (1, 2, 3) or set(state) not in (expected, expected | {"parent"}):
             raise ValueError("unsupported training-run recovery state")
         if version == 1:
@@ -328,12 +358,32 @@ class TrainingRun:
         instance.progress = progress
         instance.opponent_device = opponent_device
         instance._failed = False
+        instance._latest_scores = {}
+        instance._burst_start = None
+        for summary in state["evaluations"]:
+            if "matchups" in summary:
+                instance._latest_scores.update(summary["matchups"]["scores"])
+            if summary.get("burst_decision", {}).get("triggered"):
+                instance._burst_start = summary["game"]
+        instance._set_training_weights()
         return instance
+
+    def _set_training_weights(self, current=None):
+        self._weights = None
+        if self.config.reward_mode_training == "softmin":
+            scores = self._latest_scores
+            if self.config.training_matchup_window > 1:
+                # On a live update the new block has not yet entered checkpoint history.
+                blocks = chain((current,) if current is not None else (), reversed(self.state["evaluations"]))
+                scores = pooled_matchup_scores(blocks, self.config.training_matchup_window)
+            self._weights = MatchupWeights.from_scores(
+                (opponent_id(spec) for spec in self.opponents), scores,
+                self.config.training_softmin_temperature or self.config.softmin_temperature)
 
     @staticmethod
     def _validate_extension(state, config):
         """Check saved membership/refresh bookkeeping before scheduling new work."""
-        if state["reward_scheme"] != REWARD_SCHEME or type(state["reward_scheme_start_game"]) is not int or (
+        if state["reward_scheme"] != config.training_reward_scheme or type(state["reward_scheme_start_game"]) is not int or (
             not 0 <= state["reward_scheme_start_game"] <= state["completed_games"]
         ):
             raise ValueError("invalid saved reward scheme")
@@ -349,6 +399,12 @@ class TrainingRun:
         seen = set()
         for row in state["admissions"]:
             fields = {"run_id", "completed_games", "model_id", "artifact_path", "mean_reward", "threshold", "evaluated_pool"}
+            if config.admission_softmin_threshold is not None:
+                fields |= {"softmin", "softmin_threshold"}
+                if (row.get("softmin_threshold") != config.admission_softmin_threshold
+                        or type(row.get("softmin")) not in (int, float)
+                        or not config.admission_softmin_threshold < row["softmin"] <= 1):
+                    raise ValueError("invalid saved admission soft minimum")
             if set(row) != fields or row["run_id"] != state["run_id"] or (
                 type(row["completed_games"]) is not int
                 or not previous < row["completed_games"] <= state["last_evaluation_game"]
@@ -371,13 +427,24 @@ class TrainingRun:
                     row["artifact_path"] != pool[index].get("config", {}).get("artifact_path")
                 ):
                     raise ValueError("saved admission history differs from the current pool")
+        interval = config.replay_refresh_interval_games
+        through = state["completed_games"]
+        if "refresh_disabled" in state:
+            change = state["refresh_disabled"]
+            if (interval is not None or type(change) is not dict
+                    or set(change) != {"after_game", "previous_interval_games"}):
+                raise ValueError("invalid saved refresh schedule change")
+            through, interval = change["after_game"], change["previous_interval_games"]
+            if (type(through) is not int or not 0 <= through <= state["completed_games"]
+                    or type(interval) is not int or interval <= 0
+                    or len(state["refreshes"]) != through // interval):
+                raise ValueError("saved refresh history does not match the previous schedule")
         previous = 0
         for row in state["refreshes"]:
             fields = {"game", "sampling_seed", "archive_snapshot", "before_buffer_sizes", "buffer_sizes"}
             if set(row) not in (fields, fields | {"skipped_invalid"}) or type(row["game"]) is not int or (
-                not previous < row["game"] <= state["completed_games"]
-                or config.replay_refresh_interval_games is None
-                or row["game"] % config.replay_refresh_interval_games
+                not previous < row["game"] <= through
+                or interval is None or row["game"] % interval
                 or type(row["sampling_seed"]) is not int or not 0 <= row["sampling_seed"] < 2**64
             ):
                 raise ValueError("invalid saved refresh record")
@@ -425,12 +492,15 @@ class TrainingRun:
         save_recovery(self.latest_path, self.learner, self.buffers,
                       run_state=self.state, rngs=self.rngs)
         _atomic_json(self.directory / "metrics.json", {
+            **self._cap_counts(),
+            "cap_policy": "discard_unsettled_v1",
             "run_id": self.state["run_id"], "config": self.config.to_dict(),
             "opponents": self.state["opponents"],
             "weights_root": self.state["weights_root"],
             "reward_scheme": self.state["reward_scheme"],
             "reward_scheme_start_game": self.state["reward_scheme_start_game"],
             "admissions": self.state["admissions"], "refreshes": self.state["refreshes"],
+            **({"refresh_disabled": self.state["refresh_disabled"]} if "refresh_disabled" in self.state else {}),
             "status": self.state["status"], "completed_games": self.state["completed_games"],
             "optimizer_steps": self.learner.optimizer_steps,
             "buffer_sizes": self._buffer_sizes(),
@@ -439,10 +509,11 @@ class TrainingRun:
             "training_summaries": self.state["training_summaries"],
             "evaluations": self.state["evaluations"],
             **({"parent": self.state["parent"]} if "parent" in self.state else {}),
+            **({"comparison_id": self.state["comparison_id"]} if "comparison_id" in self.state else {}),
         })
 
     async def _training_game(self) -> None:
-        epsilon = self.config.epsilon_for_game(self.state["completed_games"])
+        epsilon = training_epsilon(self.config, self.state["completed_games"], self._burst_start)
 
         def factory(player_id, *, seed):
             return NeuralPlayer(player_id, self.learner.online.predict, FlatObservationEncoder(),
@@ -452,7 +523,9 @@ class TrainingRun:
         losses = []
 
         async def update(_transition):
-            losses.append(self.learner.update(self.buffers.sample_array_batch()).loss)
+            batch = (self.buffers.sample_array_batch() if self._weights is None
+                     else self.buffers.sample_array_batch(self._weights))
+            losses.append(self.learner.update(batch).loss)
             # Permit cancellation between updates; the last durable checkpoint
             # remains the recovery source if this incomplete game is interrupted.
             await asyncio.sleep(0)
@@ -460,14 +533,29 @@ class TrainingRun:
         self.state["attempted_games"] += 1
         result = await collect_episode(episode, max_actions=self.config.max_actions_per_game,
                                        on_transition=update)
-        self.buffers.non_demo.extend(result.transitions)
+        if result.capped:
+            if result.cap_trace is not None:
+                _atomic_json(self.directory / "cap_traces" / f"training_{self.state['attempted_games']}.json",
+                             result.cap_trace)
+            if "comparison_id" in self.state:
+                self.state["discarded_attempts"].append({
+                    "attempt": self.state["attempted_games"], "after_settled": self.state["completed_games"],
+                    "actions": result.action_count, "updates": len(losses), "epsilon": epsilon})
+                self.state["consecutive_caps"] += 1
+                return
+        else:
+            self.buffers.non_demo.extend(result.transitions)
         self.state["completed_games"] += 1
         self.state["consecutive_caps"] = 0
+        reward = result.outcome.reward
+        if self._weights is not None and not result.capped:
+            reward = self._weights.reward(result.opponent_outcomes)
         self.state["games"].append({
             "game": self.state["completed_games"], "attempt": self.state["attempted_games"],
-            "reward": result.outcome.reward, "outright_win": result.outcome.outright_win,
-            "capped": result.capped, "reward_scheme": REWARD_SCHEME,
-            "epsilon": epsilon, "actions": result.action_count, "transitions": len(result.transitions),
+            "reward": reward, "outright_win": result.outcome.outright_win,
+            **({"placement": result.outcome.reward} if self._weights is not None else {}),
+            "capped": result.capped, "reward_scheme": self.config.training_reward_scheme,
+            "epsilon": epsilon, "actions": result.action_count, "transitions": 0 if result.capped else len(result.transitions),
             "updates": len(losses), "optimizer_steps": self.learner.optimizer_steps,
             "mean_loss": sum(losses) / len(losses) if losses else None,
             "buffer_sizes": self._buffer_sizes(),
@@ -486,10 +574,10 @@ class TrainingRun:
             raise ValueError("incompatible pending evaluation metadata")
         version = metadata.get("version")
         expected = required if version == 1 else required | {"evaluated_opponents"}
-        if version in (3, 4):
+        if version in (3, 4, 5):
             expected |= {"reward_scheme"}
         if set(metadata) != expected or (
-            type(version) is not int or version not in (1, 2, 3, 4)
+            type(version) is not int or version not in (1, 2, 3, 4, 5)
             or type(metadata["block_id"]) is not int or metadata["block_id"] != block_id
             or metadata["model_fingerprint"] != fingerprint or metadata["run_id"] != self.state["run_id"]
         ):
@@ -503,15 +591,19 @@ class TrainingRun:
                 "valid", "qualifies", "outright_wins"}
         if version >= 3:
             keys |= {"capped_mask", "trajectory_games"}
-        if version == 4:
+        if (version == 5) != self.config.tracks_matchups:
+            raise ValueError("pending evaluation matchup recording differs from configuration")
+        if version == 5:
+            keys.add("matchups")
+        if version == 4 or version == 5 and self.config.q_monitor_sample_size is not None:
             keys.add("q_monitor")
         if not isinstance(summary, dict) or set(summary) != keys:
             raise ValueError("invalid evaluation summary")
-        if (version == 4) != (self.config.q_monitor_sample_size is not None):
+        if ("q_monitor" in keys) != (self.config.q_monitor_sample_size is not None):
             raise ValueError("evaluation monitoring does not match the configuration")
-        if version == 4:
+        if "q_monitor" in summary:
             validate_q_monitor(summary["q_monitor"], self.config)
-            if summary["q_monitor"]["sampling_seed"] != monitoring_seed(self.state["run_id"], block_id):
+            if summary["q_monitor"]["sampling_seed"] != self._monitoring_seed(block_id):
                 raise ValueError("evaluation monitoring seed does not match this boundary")
         for field in ("game", "attempted_games", "completed_games", "capped_games", "outright_wins"):
             if type(summary[field]) is not int or summary[field] < 0:
@@ -534,6 +626,18 @@ class TrainingRun:
             ):
                 raise ValueError("invalid evaluation timeout flags or trajectory count")
         qualifies = valid and mean is not None and mean > self.config.promotion_threshold
+        if version == 5:
+            data = summary["matchups"]
+            pool = [opponent_id(spec) for spec in self.opponents]
+            if (not isinstance(data, dict) or data.get("pool") != pool
+                    or not isinstance(data.get("games"), list) or len(data["games"]) != len(rewards)
+                    or summarize_matchups(pool, data["games"], self.config.softmin_temperature) != data):
+                raise ValueError("invalid evaluation matchups")
+            for seats, capped, reward in zip(data["games"], flags, rewards):
+                if (not seats) != capped or seats and .5 * sum(v for _, v in seats) != reward:
+                    raise ValueError("matchups disagree with evaluation placement")
+            bar = self.config.promotion_softmin_threshold
+            qualifies = qualifies and (bar is None or data["softmin"] is not None and data["softmin"] > bar)
         if summary["game"] != block_id or summary["attempted_games"] != self.config.evaluation_games or (
             summary["completed_games"] != len(rewards)
             or summary["completed_games"] + (summary["capped_games"] if version < 3 else 0) != summary["attempted_games"]
@@ -543,6 +647,9 @@ class TrainingRun:
         ):
             raise ValueError("evaluation result does not match its counts/rewards/configuration")
         Random().setstate(_tuples(metadata["evaluation_rng_after"]))
+
+    def _monitoring_seed(self, game):
+        return monitoring_seed(self.state.get("comparison_id", self.state["run_id"]), game)
 
     async def _evaluation(self) -> None:
         """Commit one evaluation, recovering safely after any interrupted stage.
@@ -584,10 +691,19 @@ class TrainingRun:
             if self.config.q_monitor_sample_size is not None:
                 monitor = collect_q_monitor(
                     self.learner, self.buffers, sample_size=self.config.q_monitor_sample_size,
-                    seed=monitoring_seed(self.state["run_id"], block_id),
+                    seed=self._monitoring_seed(block_id),
+                    **({"weights": self._weights} if self._weights is not None else {}),
                 )
-            result = await evaluate_checkpoint(frozen, self.config,
-                                                rng=self.rngs["evaluation"], opponents=evaluation_pool)
+            planned = {}
+            if "comparison_id" in self.state:
+                plans = [make_episode_plan(self.rngs["evaluation"], evaluation_pool)
+                         for _ in range(self.config.evaluation_games)]
+                # Reserve a deal-seed range disjoint from training, M3 and the held-out baseline.
+                plans = [replace(p, deck_seed=(1 << 66) + p.deck_seed) for p in plans]
+                _atomic_json(self.directory / "evaluation_plans" / f"{block_id}.json", [asdict(p) for p in plans])
+                planned["plans"] = plans
+            result = await evaluate_checkpoint(frozen, self.config, rng=self.rngs["evaluation"],
+                                               opponents=evaluation_pool, **planned)
             summary = {
                 "game": block_id, "attempted_games": result.attempted_games,
                 "completed_games": len(result.episodes), "capped_games": result.capped_games,
@@ -595,14 +711,20 @@ class TrainingRun:
                 "valid": result.valid, "qualifies": result.qualifies,
                 "outright_wins": sum(item.outcome.outright_win for item in result.episodes),
                 "capped_mask": [item.capped for item in result.episodes],
-                "trajectory_games": sum(bool(item.transitions) for item in result.episodes),
+                "trajectory_games": sum(not item.capped and bool(item.transitions) for item in result.episodes),
             }
             if monitor is not None:
                 summary["q_monitor"] = monitor
+            if self.config.tracks_matchups:
+                summary["matchups"] = result.matchups
+            for index, item in enumerate(result.episodes, 1):
+                if item.capped and item.cap_trace is not None:
+                    _atomic_json(self.directory / "cap_traces" / f"evaluation_{block_id}_{index}.json",
+                                 item.cap_trace)
             # JSON canonicalization gives the same value after either the
             # journal or SQLite metadata round trip (Random uses nested tuples).
             metadata = json.loads(json.dumps({
-                "version": 4 if monitor is not None else 3,
+                "version": 5 if self.config.tracks_matchups else 4 if monitor is not None else 3,
                 "run_id": self.state["run_id"], "block_id": block_id,
                 "reward_scheme": REWARD_SCHEME,
                 "model_fingerprint": fingerprint, "summary": summary,
@@ -639,7 +761,8 @@ class TrainingRun:
             decision = pool.consider_candidate(
                 frozen, EvaluationSummary(tuple(summary["rewards"]), summary["attempted_games"],
                                            summary["capped_games"], summary["mean_reward"],
-                                           tuple(summary["capped_mask"]) if "capped_mask" in summary else None),
+                                           tuple(summary["capped_mask"]) if "capped_mask" in summary else None,
+                                           summary.get("matchups", {}).get("softmin")),
                 completed_games=block_id, evaluated_pool=evaluated_opponents,
             )
             admission = asdict(decision)
@@ -652,16 +775,38 @@ class TrainingRun:
             improved = summary["valid"] and (self.state["best_mean"] is None or
                                              summary["mean_reward"] > self.state["best_mean"])
         summary["improved_best"] = improved
+        summary["promoted"] = archived is not None
         summary["evaluated_opponents"] = evaluated_opponents
         summary["admission"] = admission
         summary["pool_size_after"] = len(self.opponents)
         summary["reward_scheme"] = metadata.get("reward_scheme", "placement_points_v1")
         summary["buffer_sizes"] = self._buffer_sizes()
+        settled = [reward for reward, capped in zip(summary["rewards"],
+                   summary.get("capped_mask", [False] * len(summary["rewards"]))) if not capped]
+        summary["settled_games"] = len(settled)
+        summary["cap_rate"] = summary["capped_games"] / summary["attempted_games"]
+        summary["settled_mean_placement"] = sum(settled) / len(settled) if settled else None
+        summary["timeout_adjusted_mean"] = (
+            summary["mean_reward"] if metadata["version"] >= 3 else None
+        )
+        if "matchups" in summary:
+            self._latest_scores.update(summary["matchups"]["scores"])
+            self._set_training_weights(summary)
+            if self._weights is not None:
+                summary["next_training_weights"] = self._weights.by_id.copy()
+            metrics = {}
+            if self.config.reward_mode_evaluation in ("both", "placement"):
+                metrics["placement"] = summary["settled_mean_placement"]
+            if self.config.reward_mode_evaluation in ("both", "softmin"):
+                metrics["softmin"] = summary["matchups"]["softmin"]
+            summary["reported_scores"] = metrics
+            self._check_burst(summary)
         if improved:
             save_best(self.directory / "best.pt", frozen, config=self.config,
                       metadata={"run_id": self.state["run_id"], "game": block_id,
                                 "mean_reward": summary["mean_reward"], "model_fingerprint": fingerprint,
                                 "reward_scheme": summary["reward_scheme"],
+                                **({"softmin": summary["matchups"]["softmin"]} if "matchups" in summary else {}),
                                 "opponents": evaluated_opponents,
                                 "best_selection": "latest_qualifying" if self.config.opponent_pool_mode == "growing" else "highest_mean"})
             self.state["best_mean"], self.state["best_game"] = summary["mean_reward"], block_id
@@ -670,6 +815,23 @@ class TrainingRun:
         self._save()
         journal_path.unlink(missing_ok=True)
         self._report({"type": "evaluation", **summary})
+
+    def _check_burst(self, summary):
+        config = self.config
+        if config.epsilon_schedule != "burst_taper":
+            return
+        group = config.burst_group_blocks
+        interval = config.evaluation_interval_games
+        game = summary["game"]
+        blocks = game // interval - config.epsilon_decay_games // interval
+        if blocks < 2 * group or blocks % group:
+            return
+        history = self.state["evaluations"][-(2 * group - 1):] + [summary]
+        data = [item["matchups"] for item in history]
+        decision = burst_decision(config, data[:group], data[group:], seed=game)
+        summary["burst_decision"] = decision
+        if decision["triggered"]:
+            self._burst_start = game
 
     def _refresh_due(self) -> bool:
         interval = self.config.replay_refresh_interval_games
@@ -756,7 +918,7 @@ class TrainingRun:
         """Train to the configured total (or an earlier recoverable segment end).
 
         Count natural and timeout training endings, not evaluation games.
-        Timeout trajectories enter non_demo with reward -1. Unexpected
+        Timeout attempts advance the schedule and contribute no replay. Unexpected
         errors/interruption preserve the prior durable checkpoint; discard this
         in-memory session and resume from disk rather than reusing partial state.
         """
@@ -780,12 +942,22 @@ class TrainingRun:
                 previous_games = self.state["completed_games"]
                 await self._training_game()
                 if self.state["completed_games"] == previous_games:
+                    if self.state["consecutive_caps"] >= self.state["max_consecutive_caps"]:
+                        self.state["status"] = "stopped_after_caps"
+                        self._save()
+                        return self.summary()
                     continue
                 games = self.state["completed_games"]
                 if games % self.config.evaluation_interval_games == 0:
                     window = self.state["games"][-self.config.evaluation_interval_games:]
+                    rewards = [item["reward"] for item in window if not item.get("capped")]
+                    caps = sum(bool(item.get("capped")) for item in window)
+                    if "comparison_id" in self.state:
+                        caps += sum(previous_games + 1 - len(window) <= r["after_settled"] < games
+                                    for r in self.state["discarded_attempts"] if "after_settled" in r)
                     record = {"game": games, "games": len(window),
-                              "mean_reward": sum(item["reward"] for item in window) / len(window),
+                              "mean_reward": sum(rewards) / len(rewards) if rewards else None,
+                              "capped_games": caps, "cap_rate": caps / (len(window) + caps) if "comparison_id" in self.state else caps / len(window),
                               "epsilon": window[-1]["epsilon"], "optimizer_steps": self.learner.optimizer_steps,
                               "buffer_sizes": self._buffer_sizes()}
                     self.state["training_summaries"].append(record)
@@ -804,12 +976,18 @@ class TrainingRun:
             self._failed = True
             raise
 
+    def _cap_counts(self) -> dict:
+        caps = sum(row.get("capped", False) for row in self.state["games"]) + len(self.state["discarded_attempts"])
+        attempts = self.state["attempted_games"]
+        return {"attempted_games": attempts, "settled_games": attempts - caps, "capped_games": caps,
+                "cap_rate": caps / attempts if attempts else None}
+
     def summary(self) -> dict:
         """Return small run-level results; detailed per-game metrics live on disk."""
         return {"run_id": self.state["run_id"], "status": self.state["status"],
                 "completed_games": self.state["completed_games"],
                 "discarded_games": len(self.state["discarded_attempts"]),
-                "capped_games": sum(row.get("capped", False) for row in self.state["games"]),
+                **self._cap_counts(),
                 "optimizer_steps": self.learner.optimizer_steps,
                 "buffer_sizes": self._buffer_sizes(),
                 "best_mean": self.state["best_mean"], "best_game": self.state["best_game"],
@@ -821,13 +999,21 @@ class TrainingRun:
 def _print_progress(event: dict) -> None:
     kind = event["type"]
     if kind == "training_summary":
-        print(f"Training {event['game']}: mean reward {event['mean_reward']:.4f}, "
+        mean = "n/a" if event["mean_reward"] is None else f"{event['mean_reward']:.4f}"
+        print(f"Training {event['game']}: settled mean reward {mean}, capped {event['cap_rate']:.1%}, "
               f"epsilon {event['epsilon']:.4f}, updates {event['optimizer_steps']}", flush=True)
     elif kind == "evaluation":
         mean = "n/a" if event["mean_reward"] is None else f"{event['mean_reward']:.4f}"
-        print(f"Evaluation at {event['game']}: mean {mean}, capped {event['capped_games']}, "
-              f"best updated={event['improved_best']}, promoted={event['qualifies']}, "
+        scores = f"timeout-adjusted mean {mean}, settled mean {event['settled_mean_placement']}"
+        if "reported_scores" in event:
+            scores = ", ".join(f"{key} {value:.4f}" if value is not None else f"{key} n/a"
+                               for key, value in event["reported_scores"].items())
+        print(f"Evaluation at {event['game']}: {scores}, capped {event['capped_games']} ({event['cap_rate']:.1%}), "
+              f"best updated={event['improved_best']}, promoted={event['promoted']}, "
               f"opponent added={event['admission']['added']}, pool={event['pool_size_after']}", flush=True)
+        if "burst_decision" in event:
+            print("Exploration burst started." if event["burst_decision"]["triggered"]
+                  else "Soft minimum improved significantly; epsilon stays at its floor.", flush=True)
         if "q_monitor" in event:
             monitored = event["q_monitor"]
             def number(value):
@@ -860,6 +1046,7 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--config", type=Path, help="JSON produced by TrainingConfig.to_dict()")
     parser.add_argument("--games", type=int, help="total training games for a fresh run")
+    parser.add_argument("--evaluation-games", type=int, help="game attempts per future evaluation block (fresh or resumed run)")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--device", help="auto, cpu, cuda, or cuda:<index>")
     parser.add_argument("--cpu-threads", type=int, help="PyTorch CPU threads; overrides saved/configured count (default: 1)")
@@ -867,20 +1054,25 @@ def main(argv=None) -> int:
     parser.add_argument("--opponent-device", default="cpu", help="device for frozen neural opponents (default: cpu)")
     parser.add_argument("--weights-root", type=Path, help="destination for newly admitted neural players (default: players/neural/weights)")
     parser.add_argument("--resume", type=Path, help="path to latest.pt")
+    parser.add_argument("--disable-replay-refresh", action="store_true",
+                        help="on resume, stop future archive refreshes and keep existing replay")
     parser.add_argument("--until-games", type=int, help="save and stop at this completed-game count")
     args = parser.parse_args(argv)
+    if args.disable_replay_refresh and not args.resume:
+        parser.error("--disable-replay-refresh requires --resume; for a fresh run set replay_refresh_interval_games to null in the config")
     if args.resume and any(value is not None for value in (args.config, args.games, args.seed, args.output, args.archive, args.catalog_file, args.weights_root)):
-        parser.error("resume uses saved config, opponent pool and run directory; only device/cpu-threads/opponent-device/until-games may override")
+        parser.error("resume uses saved config, opponent pool and run directory; only device/cpu-threads/opponent-device/evaluation-games/disable-replay-refresh/until-games may override")
     try:
         if args.resume:
             run = TrainingRun.resume(args.resume, device=args.device, cpu_threads=args.cpu_threads,
-                                     opponent_device=args.opponent_device, progress=_print_progress)
+                                     opponent_device=args.opponent_device, evaluation_games=args.evaluation_games,
+                                     disable_replay_refresh=args.disable_replay_refresh, progress=_print_progress)
         else:
             config = TrainingConfig() if args.config is None else TrainingConfig.from_dict(
                 json.loads(args.config.read_text(encoding="utf-8")))
             overrides = {field: value for field, value in (
                 ("training_games", args.games), ("seed", args.seed), ("device", args.device),
-                ("cpu_threads", args.cpu_threads)
+                ("cpu_threads", args.cpu_threads), ("evaluation_games", args.evaluation_games)
             ) if value is not None}
             config = replace(config, **overrides)
             configure_cpu_threads(config.cpu_threads)
@@ -893,7 +1085,8 @@ def main(argv=None) -> int:
         print(f"Run {run.state['run_id']} on {run.learner.device}, algorithm={run.config.algorithm}, "
               f"architecture=v{run.config.architecture_version}, "
               f"clip_targets={run.config.clip_targets}, "
-              f"CPU threads={run.config.cpu_threads}; "
+              f"CPU threads={run.config.cpu_threads}, "
+              f"evaluation={run.config.evaluation_games} games every {run.config.evaluation_interval_games} training games; "
               f"recovery: {run.latest_path}", flush=True)
         result = asyncio.run(run.run(until_games=args.until_games))
         return 2 if result["status"] == "stopped_after_caps" else 0

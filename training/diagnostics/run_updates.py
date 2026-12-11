@@ -292,6 +292,7 @@ async def run_diagnostic(
                 game_record = {
                     "game": local_game, "epsilon": epsilon, "reward": result.outcome.reward,
                     "capped": result.capped, "actions": result.action_count,
+                    **({"cap_trace": result.cap_trace} if result.capped else {}),
                     "transitions": len(result.transitions), "updates": len(losses),
                     "optimizer_steps": learner.optimizer_steps,
                     "mean_loss": sum(losses) / len(losses) if losses else None,
@@ -312,6 +313,7 @@ async def run_diagnostic(
                     }
                     _write_json(output / "progress.json", progress)
                     print("DIAGNOSTIC_PROGRESS", json.dumps(progress, separators=(",", ":")), flush=True)
+            settled_rewards = [r["reward"] for r in game_records if not r["capped"]]
             probe("final")
             save_recovery(output / "final_recovery.pt", learner, buffers,
                           run_state=recovery_state("complete"), rngs=rngs)
@@ -321,7 +323,8 @@ async def run_diagnostic(
                 "final_optimizer_steps": learner.optimizer_steps,
                 "elapsed_seconds": time.perf_counter() - wall_start,
                 "capped_games": sum(row["capped"] for row in game_records),
-                "mean_training_reward": sum(row["reward"] for row in game_records) / games,
+                "cap_rate": (games - len(settled_rewards)) / games,
+                "mean_training_reward": sum(settled_rewards) / len(settled_rewards) if settled_rewards else None,
                 "final_buffer_sizes": {"demo": len(buffers.demo), "non_demo": len(buffers.non_demo)},
                 "incidents": incident_records, "final_probe": latest_probe,
             }

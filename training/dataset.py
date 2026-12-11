@@ -20,7 +20,7 @@ from typing import Literal
 from action_codec import ActionCodec
 from players.neural.encoder import FlatObservationEncoder
 
-from .rewards import REWARD_SCHEME
+from .rewards import REWARD_SCHEME, checked_outcomes
 from .transitions import Transition
 
 
@@ -141,7 +141,32 @@ def _whole_episodes(items: Iterable[Transition]) -> Iterator[Transition]:
         raise ValueError("partition ends with an incomplete episode")
 
 
-def save_dataset(path: str | Path, dataset: TransitionDataset) -> None:
+def _create_outcome_table(connection) -> None:
+    connection.execute("""CREATE TABLE IF NOT EXISTS terminal_outcomes (
+        partition TEXT NOT NULL, transition_id INTEGER NOT NULL, outcomes TEXT NOT NULL,
+        PRIMARY KEY(partition, transition_id)) WITHOUT ROWID""")
+
+
+def _outcome_column(connection, partition: Partition) -> str:
+    """Read sparse terminal labels alongside selected rows, including old archives."""
+    if partition not in ("demo", "non_demo"):
+        raise ValueError("unknown archive partition")
+    exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='terminal_outcomes'").fetchone()
+    if not exists:
+        return "NULL"
+    return (f"(SELECT outcomes FROM terminal_outcomes WHERE partition='{partition}' "
+            f"AND transition_id={partition}.id)")
+
+
+def _decode_outcomes(stored):
+    if stored is None:
+        return None
+    if not isinstance(stored, str):
+        raise ValueError("archived opponent outcomes must be JSON text")
+    return checked_outcomes(json.loads(stored))
+
+
+def save_dataset(path: str | Path, dataset: TransitionDataset, *, provenance: dict | None = None) -> None:
     """Write both partitions and format metadata to a new SQLite file.
 
     Refuse to overwrite an existing file. All rows belong to a single database
@@ -157,6 +182,10 @@ def save_dataset(path: str | Path, dataset: TransitionDataset) -> None:
         connection = sqlite3.connect(path)
         with connection:
             connection.execute("BEGIN")
+            if provenance is not None:
+                connection.execute("CREATE TABLE seed_provenance (document TEXT NOT NULL)")
+                connection.execute("INSERT INTO seed_provenance VALUES (?)",
+                                   (json.dumps(provenance, allow_nan=False),))
             connection.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             connection.executemany("INSERT INTO metadata VALUES (?, ?)", ((key, json.dumps(value)) for key, value in _METADATA.items()))
             for partition in ("demo", "non_demo"):
@@ -178,6 +207,12 @@ def save_dataset(path: str | Path, dataset: TransitionDataset) -> None:
                       _pack_state(item.next_state), int(item.done), bytes(item.mask), bytes(item.next_mask))
                      for item in records),
                 )
+                labels = [(partition, index, json.dumps(item.opponent_outcomes))
+                          for index, item in enumerate(getattr(dataset, partition), 1)
+                          if item.opponent_outcomes is not None]
+                if labels:
+                    _create_outcome_table(connection)
+                    connection.executemany("INSERT INTO terminal_outcomes VALUES (?, ?, ?)", labels)
     except BaseException:
         if connection is not None:
             connection.close()
@@ -208,14 +243,16 @@ def iter_transitions(path: str | Path, partition: Partition | None = None) -> It
         metadata = {key: json.loads(value) for key, value in connection.execute("SELECT key, value FROM metadata")}
         _check_metadata(metadata)
         for table in ("demo", "non_demo") if partition is None else (partition,):
-            cursor = connection.execute(f"SELECT state, action_id, reward, next_state, done, mask, next_mask FROM {table} ORDER BY id")
+            column = _outcome_column(connection, table)
+            cursor = connection.execute(f"SELECT state, action_id, reward, next_state, done, mask, next_mask, {column} FROM {table} ORDER BY id")
 
             def records() -> Iterator[Transition]:
-                for state, action_id, reward, next_state, done, mask, next_mask in cursor:
+                for state, action_id, reward, next_state, done, mask, next_mask, outcomes in cursor:
                     if type(done) is not int or done not in (0, 1):
                         raise ValueError("invalid stored done value")
                     yield Transition(_unpack_state(state), action_id, reward, _unpack_state(next_state),
-                                     bool(done), _unpack_mask(mask), _unpack_mask(next_mask))
+                                     bool(done), _unpack_mask(mask), _unpack_mask(next_mask),
+                                     _decode_outcomes(outcomes))
 
             yield from _whole_episodes(records())
     finally:

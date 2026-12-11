@@ -279,7 +279,33 @@ class Simulator:
         if type(player_id) is not int or player_id not in self.PLAYER_IDS:
             raise ValueError("player_id must be an integer from 1 through 4")
 
-        return self._observation_from_state(self._snapshot_state(), player_id)
+        # Current views do not need copies of the private deck, other hands, or RNG.
+        return Observation(
+            player_id=player_id,
+            current_player_id=self._current_player_id,
+            phase=self._phase,
+            hand=tuple(self._hands[player_id]),
+            players=tuple(
+                PublicPlayerState(
+                    player_id=public_player_id,
+                    coins=self._coins[public_player_id],
+                    hand_size=len(self._hands[public_player_id]),
+                    investments=tuple(self._investments[public_player_id]),
+                    known_hand_counts=tuple(
+                        (company_id, self._known_hand_counts[public_player_id][company_id])
+                        for company_id in self.COMPANY_IDS
+                    ),
+                )
+                for public_player_id in self.PLAYER_IDS
+            ),
+            market=tuple(self._market),
+            deck_size=len(self._deck),
+            anti_monopoly_owners=tuple(
+                (company_id, self._anti_monopoly_owners[company_id])
+                for company_id in self.COMPANY_IDS
+            ),
+            taken_company_this_turn=self._taken_company_this_turn,
+        )
 
     def get_history_state(self, turns: int | None = None) -> tuple[SimulatorState, ...]:
         """Return the most recent recorded states, ordered oldest to newest.
@@ -373,8 +399,8 @@ class Simulator:
 
         Share only immutable, visible values. The viewer's exact hand remains
         separate from the public known counts, even for the viewer's own seat.
-        Used for both current and historical observations to keep visibility
-        rules consistent. No full-state reference is included in the result.
+        Historical views use this path; current views copy visible live fields
+        directly. No full-state reference is included in the result.
         """
         hands = dict(state.hands)
         investments = dict(state.investments)

@@ -22,9 +22,8 @@ from players.neural.q_network import QNetwork
 from players.rule_based.registry import OpponentSpec
 
 from .config import TrainingConfig
-from .episodes import EpisodeResult
 from .evaluation import EvaluationResult, EvaluationSummary
-from .rewards import EpisodeOutcome, TIMEOUT_REWARD
+from .rewards import TIMEOUT_REWARD
 
 
 def _json(value) -> str:
@@ -67,11 +66,6 @@ def _validate_evaluation(evaluation: EvaluationResult | EvaluationSummary, confi
         _reward(evaluation.promotion_threshold, "promotion_threshold")
         if not evaluation.valid:
             raise ValueError("evaluation timeout counts or rewards do not match its episodes")
-        for episode, reward in zip(evaluation.episodes, evaluation.rewards):
-            if not isinstance(episode, EpisodeResult) or not isinstance(episode.outcome, EpisodeOutcome) or (
-                _reward(episode.outcome.reward, "episode reward") != reward
-            ):
-                raise ValueError("evaluation rewards must match their completed episodes")
     elif not legacy:
         if not isinstance(evaluation.capped_mask, tuple) or len(evaluation.capped_mask) != completed or (
             any(type(item) is not bool for item in evaluation.capped_mask)
@@ -103,6 +97,8 @@ class AdmissionRecord:
     mean_reward: float
     threshold: float
     _evaluated_pool_json: str = field(repr=False)
+    softmin: float | None = None
+    softmin_threshold: float | None = None
 
     @property
     def evaluated_pool(self) -> list[dict]:
@@ -114,6 +110,8 @@ class AdmissionRecord:
             "model_id": self.model_id, "artifact_path": str(self.artifact_path),
             "mean_reward": self.mean_reward, "threshold": self.threshold,
             "evaluated_pool": self.evaluated_pool,
+            **({"softmin": self.softmin, "softmin_threshold": self.softmin_threshold}
+               if self.softmin_threshold is not None else {}),
         }
 
 
@@ -208,7 +206,9 @@ class OpponentPool:
         if not evaluation.valid:
             return AdmissionResult(False, False, "capped_evaluation")
         threshold = self._config.opponent_admission_threshold
-        if evaluation.mean_reward <= threshold:
+        softmin_bar = self._config.admission_softmin_threshold
+        if evaluation.mean_reward <= threshold or (softmin_bar is not None and
+                (evaluation.softmin is None or not softmin_bar < evaluation.softmin <= 1)):
             return AdmissionResult(False, False, "below_threshold")
 
         model_id = neural_policy_id(candidate)
@@ -226,6 +226,8 @@ class OpponentPool:
                     "source": "opponent_admission", "run_id": self._run_id,
                     "completed_games": completed_games,
                     "mean_reward": evaluation.mean_reward,
+                    **({"softmin": evaluation.softmin, "admission_softmin_threshold": softmin_bar}
+                       if softmin_bar is not None else {}),
                     "opponent_admission_threshold": threshold,
                     "evaluated_pool": json.loads(evaluated_json),
                 },
@@ -238,6 +240,7 @@ class OpponentPool:
         record = AdmissionRecord(
             self._run_id, completed_games, model_id, path.resolve(),
             float(evaluation.mean_reward), threshold, evaluated_json,
+            evaluation.softmin, softmin_bar,
         )
         self._opponents = members
         self._admissions = (*self._admissions, record)

@@ -1,0 +1,52 @@
+# Double DQN at 24,000 games
+
+[Results and plateau diagnosis](RESULTS.md) · [Five-policy holdout](../../results/evaluation/m3_double_dqn_24000_heldout_5000/joint_report.md)
+
+Can Double DQN reduce optimistic move estimates and improve the weakest matchups? Two independent recoveries of the frozen scalar 14,400 parent each add 9,600 settled games. The original request covered the 64/64 run. The expanded request added the 16/112 run after the first had started. We reserved the same fresh evaluation schedule and pinned the new primary comparison before either endpoint was evaluated.
+
+| Policy | Algorithm | Demo rows | Recent rows | Use |
+|---|---|---:|---:|---|
+| reference_9600 | DQN | 64 | 64 | Saved reference |
+| parent_14400 | DQN | 64 | 64 | Unchanged frozen parent |
+| plain_24000 | DQN | 64 | 64 | Existing fixed-reward control |
+| double_24000 | Double DQN | 64 | 64 | Fresh continuation from 14,400 |
+| double_16_112_24000 | Double DQN | 16 | 112 | Fresh continuation from 14,400 |
+
+The primary contrast is 16/112 minus 64/64 within Double DQN on held-out soft minimum at temperature 0.10. The 64/64 Double DQN minus plain DQN contrast isolates the target calculation. The 16/112 Double DQN versus plain DQN comparison changes both factors. A positive lower 95% bound supports an improvement for this training lineage. The full goal requires simultaneous positive lower bounds for all 51 rivals. Neither run promotes a policy, adds opponents, refreshes replay or continues past 24,000.
+
+## What was verified
+
+[Comparator checks](../../results/training/m3_double_dqn_14400_24000/comparator.json) cover the previous fixed 24,000 recovery, its 14,400 source hash and history, all 9,600 rewards, 24 regular schedules, training RNG and optimizer counts. The same seed, configuration, seating plan, fixed scalar reward and opponent pool apply. The earlier cadence run has its own paths, cadence identifier and start marker for the frozen schedule. The fresh 64/64 DQN control from the [replay experiment](../replay_proportion/RESULTS.md) reproduced the old fixed 19,200 state exactly. Only the existing plain DQN endpoint is evaluated here.
+
+The private runtimes reuse the previously verified sampling instrumentation. Both keep the original gameplay, network, AdamW optimizer, learning rate, target update schedule, clipping, replay insertion and exploration. The two Double DQN runtime filesets differ only in which directory and batch counts the sampling observer expects. The 16/112 clone changes the batch-size fields in both the training configuration and replay snapshot. Its initial network weights, optimizer, replay contents and random streams come directly from the 14,400 parent, independently of the first arm. Sampling different counts changes subsequent replay RNG positions. A different policy can change the number of decisions and updates within a game.
+
+Before each GPU launch, the production `python -B -u -m training.train --resume … --opponent-device cuda --until-games 14400` command opens and saves the staged recovery without playing a game. The [first preflight](../../results/training/m3_double_dqn_14400_24000/preflight.json) and [second preflight](../../results/training/m3_double_dqn_14400_24000/recent_112/preflight.json) check that state, then exercise an independent, disposable learner through the production CUDA update. In the test an illegal action has the largest online score. Among legal actions the online network chooses slot 1 and the target network prefers slot 2. The expected label is the target network's value of slot 1, −0.625. Another row checks target clipping from 2.0 to 1.5. Of 128 rows only the two nonterminal rows enter next-state scoring. Positive, negative and zero terminal rewards pass through unchanged. The test compares the real update loss with a separately computed loss and verifies that the recovery hash did not change. No test episode or test optimizer state enters training.
+
+The [64/64 protocol](../../results/training/m3_double_dqn_14400_24000/protocol.json) and [16/112 protocol](../../results/training/m3_double_dqn_14400_24000/recent_112/protocol.json) record the frozen scalar weights, pool, seed, schedule hashes, environment and runtime hashes. Training deals, seats, opponent choices and player seeds are verified per attempt. Each capped attempt consumes the matching plan, discards its incomplete trajectory and does not count toward the settled target. Reward checks use the original weights from the 10,000-table calibration at temperature 0.20. Regular evaluation uses 1,000 matched attempts every 400 settled games. The last 1,000-game evaluation remains a progress measure.
+
+## Local queue and saves
+
+Use the Startups environment from the repository root. For a new run the first commands are `python -B -u experiments/double_dqn/preflight.py` and `python -B -u experiments/double_dqn/run.py`. The second commands are `python -B -u experiments/double_dqn/second_arm.py prepare` and `python -B -u experiments/double_dqn/queue_recent.py`. Each supervisor uses an exclusive file lock and an existing receipt prevents a fresh launch over the same job. Staging the second clone and checking its source samples are CPU-only. The second supervisor waits for the first supervisor's completion before opening the GPU entry point. This keeps the running job intact and uses only one trainer at a time.
+
+The [combined dashboard](../../results/training/m3_double_dqn_14400_24000/combined_dashboard.json) refreshes approximately every six seconds. The `arms` keys are `double_64_64` and `double_16_112`. Each contains live settled games, the latest on-disk save, the latest completed evaluation, regular history, sampling timestamp and paths to metrics, sampling records and the recovery. `active_log`, `first_process` and `second_process` identify the active command. A per-attempt log can pause during a regular evaluation. Check timestamps, log growth, an advancing optimizer count and completion receipts before interpreting a missing PID in a separate shell. The 16/112 metrics and sampling paths begin receiving records at GPU readback and training, respectively.
+
+| Arm | Receipt | Working recovery | Retained 19,200 | Retained 24,000 |
+|---|---|---|---|---|
+| 64/64 | [Launch](../../results/training/m3_double_dqn_14400_24000/launch.json) | [latest.pt](../../results/training/m3_double_dqn_14400_24000/double_dqn/latest.pt) | [Directory](../../results/training/m3_double_dqn_14400_24000/milestones/19200/) | [Directory](../../results/training/m3_double_dqn_14400_24000/milestones/24000/) |
+| 16/112 | [Queue](../../results/training/m3_double_dqn_14400_24000/recent_112/queue.json) and [launch](../../results/training/m3_double_dqn_14400_24000/recent_112/launch.json) | [latest.pt](../../results/training/m3_double_dqn_14400_24000/recent_112/challenger/latest.pt) | [Directory](../../results/training/m3_double_dqn_14400_24000/recent_112/milestones/19200/) | [Directory](../../results/training/m3_double_dqn_14400_24000/recent_112/milestones/24000/) |
+
+Each saved milestone includes the exact recovery, its local archive, best model, metrics, sample log and a checksum receipt. A copy keeps the original archive path in its recovery metadata. Use the cadence experiment's `boundary.py` materialisation helper to relocate the archive before resuming a copied milestone elsewhere. For an interrupted queue, inspect the current child log and the most recent on-disk save. Resume the affected supervisor with `--recover` after it exits. A STOP marker in the related training directory prevents the next child from starting. Remove it before resuming. If recovery replays an attempt after an interruption, verification uses its final log entry.
+
+## Final comparison
+
+The first queue evaluates both references, the saved fixed plain DQN model and Double DQN 64/64. Its four-policy report is intermediate. The second queue adds only the Double DQN 16/112 endpoint on the same 5,000 tables, with the same opponent and controller seeds, starting player and deck. Schedule seed 202612111118 is separate from the training seed. The fresh deals were checked against 42,096 distinct historical lineup deck seeds, the 812 teacher games and the 24 regular blocks. Every policy has 1,250 appearances per focal seat.
+
+The [joint report](../../results/evaluation/m3_double_dqn_24000_heldout_5000/joint_report.md) and [joint comparison JSON](../../results/evaluation/m3_double_dqn_24000_heldout_5000/joint_comparison.json) supersede the intermediate comparison for the expanded question. All ten pairwise contrasts resample matched whole tables 5,000 times. The per-rival changes are pointwise and the all-rivals milestone uses a separate simultaneous bound. Results describe one training seed. The joint report table separator was widened by one column after the queue receipt to match the fifth policy. It changes only Markdown formatting.
+
+## Follow-up diagnostics
+
+After the joint comparison, run `python -B experiments/double_dqn/diagnose.py` in the same local environment to reproduce [the calibration and retention checks](../../results/evaluation/m3_double_dqn_24000_heldout_5000/diagnostics.json). These exploratory checks use the existing games and saved networks. They do not select checkpoints or alter the primary comparison.
+
+The script verifies the full schedule after replacing each focal ID, joins outcomes by game number, and rescores every table using the original fixed reward. It reconstructs the first legal choice after the compulsory draw on tables where the learner starts. All networks see identical openings. Their best legal predictions are compared with the actual fixed returns on those tables. The 9,600 policy predates this reward, so only its outcomes are rescored. A terminal error on the parent's labelled recent buffer measures retention. The within-checkpoint error measures fit on each model's own recent data. Neither is an independent test of generalisation.
+
+For each rival the script also calculates the local sensitivity of the soft minimum, proportional to `exp(−margin / 0.10)`. This gives the change in the evaluation score for a small change in that margin with the others held fixed. Under uniform opponent sampling, the relative expected weight on each rival in the fixed scalar reward is its coefficient divided by the sum of all coefficients. These two weight distributions describe different objectives and can drift apart as the policy changes.

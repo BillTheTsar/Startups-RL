@@ -6,8 +6,18 @@ folder (`D:\Startups`) unless a guide says otherwise.
 
 ## Running and managing training
 
+**How do I start a run with soft-minimum rewards and exploration bursts?** Activate the Startups environment. After approving and copying the [M3 v1 seed archive](buffer_building.md#first-run-teacher-archive), run this from the project root:
+
+```powershell
+python -m training.train --config configs/softmin_burst_training.json --catalog-file configs/training_pool_1_21.json --archive buffer_data/threshold_player_2_v1_run1.sqlite3 --until-games 2400
+```
+
+The config sets `reward_mode_training` to `"softmin"`, `epsilon_schedule` to `"burst_taper"`, and `reward_mode_evaluation` to `"both"`. The guide includes the separate command for building the archive when ready. [Soft-minimum rewards and exploration bursts](training.md#train-with-soft-minimum-rewards-and-exploration-bursts)
+
 | Your question | Read |
 | --- | --- |
+| Where can I see the design decisions and the problems that motivated them? | [Problems and decisions, in chronological order](problems_and_decisions.md) |
+| How do I resume the 2,400-game pilot with 1,000 games per evaluation? | [Copy the checkpoint and verify the evaluation size](training.md#use-1000-games-per-evaluation-after-the-pilot) |
 | Is training implemented, and how do I start it? | [Start a training run](training.md) |
 | How do I start architecture version 2 with LayerNorm from a configuration? | [Train with LayerNorm](training.md#train-with-layernorm-architecture-version-2) |
 | How can I track Q-value percentiles and hidden-layer activity during training? | [Optional Q-value monitoring](training.md#track-q-values-during-training) |
@@ -19,15 +29,17 @@ folder (`D:\Startups`) unless a guide says otherwise.
 | How do I let successful neural models join the opponent pool while training? | [Growing-pool walkthrough](training.md#train-with-a-growing-opponent-pool) |
 | Does `best.pt` mean the highest score or the latest qualifying model? How do admission and demonstration promotion differ? | [Admission and best-model rules](training.md#admission-and-best-model-rules) |
 | How do periodic buffer refreshes work, and what happens to RAM-only examples? | [Refresh both buffers from the archive](training.md#refresh-both-buffers-from-the-archive) |
+| How do I keep live replay and turn off future archive refreshes on a copy of the 7,200-game control? | [Zero-game resume command and checks](training.md#keep-live-replay-after-game-7200) |
 | Does increasing CPU thread counts make training faster? How do I change the setting? | [CPU threads and faster batches](training.md#cpu-threads-and-faster-batches) |
 | Which archive records are checked when loading or refreshing replay? What happens to invalid selections? | [Archive validation](training.md#archive-validation) |
 | How do I run a short segment or resume an interrupted run? | [Short segments and resume](training.md#short-segments-and-resume) |
 | How do I continue finished training with new settings while keeping the learned weights and replay examples? | [Continue finished training with new settings](training.md#continue-finished-training-with-new-settings) |
 | Can a new training stage use a different pool? What happens to the pool on exact resume? | [Change opponents in a new stage](training.md#keep-or-change-the-opponent-pool-in-the-new-stage) and [exact resume](training.md#short-segments-and-resume) |
 | How often are updates, evaluations and saves performed? | [Training schedule](training.md#training-schedule) and [evaluation and promotion](training.md#evaluation-and-promotion) |
+| How do I run several evaluation games at once? | [Standalone evaluation](evaluation.md#run-several-games-at-once) and [evaluation during training](training.md#parallel-evaluation-during-training) |
 | Where are training outputs written, and what does the directory contain? | [Output directory and layout](training.md#output-directory-and-layout) |
 | What are `latest.pt`, `best.pt` and `metrics.json`? Why does the recovery file get larger? | [Run files](training.md#run-files) |
-| What happens at the action cap? Does the `-1` penalty count in training and evaluation? | [Training schedule](training.md#training-schedule) and [evaluation and promotion](training.md#evaluation-and-promotion) |
+| What happens at the action cap, and how do settled and timeout-adjusted scores differ? | [Training schedule](training.md#training-schedule) and [evaluation and promotion](training.md#evaluation-and-promotion) |
 | What happens if the program crashes while saving examples to the database? | [Safe archive updates and recovery](training.md#safe-archive-updates-and-recovery) |
 | Which conda environment and GPU packages should I use? | [Environment](neural_training_components.md#environment) and [environment.yml](../environment.yml) |
 

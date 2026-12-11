@@ -39,8 +39,8 @@ The output folder must not already exist. `--archive path.sqlite3` selects
 another compatible database. Its `demo` and `non_demo` groups must each contain
 enough examples for one training batch. During setup, training loads a random
 sample from each group, up to that buffer's capacity. This does not change the
-database. New configurations also refresh both RAM buffers every 5,000 completed
-games by default; see [buffer refreshes](#refresh-both-buffers-from-the-archive).
+database. The generic configuration repeats that load every 5,000 games. The soft-minimum
+preset loads the archive once. See [buffer refreshes](#refresh-both-buffers-from-the-archive).
 
 `--games 1000` changes a fresh run's total. For other settings, save a complete
 `TrainingConfig.to_dict()` JSON object and supply `--config config.json`.
@@ -50,6 +50,91 @@ array-based replay batches are used automatically.
 Epsilon is the chance of choosing a random legal action during training.
 Changing the game total does not change how quickly epsilon decreases; its
 default decrease still runs over 10,000 completed games.
+
+## Train with soft-minimum rewards and exploration bursts
+
+Use the 90,000-game [example configuration](../configs/softmin_burst_training.json) with the rule-based and Neural1–21 pool. It uses the clipped DQN settings from the earlier from-scratch run. The experiment follows one model's progress with both changes enabled.
+
+Fresh runs using this preset load both replay buffers once at startup. After that, each settled training game adds its transitions to live replay. The oldest entries leave as each buffer fills. [How to apply this to an existing checkpoint](#keep-live-replay-after-game-7200)
+
+The first run uses a fresh [ThresholdPlayer2 seed archive](buffer_building.md#first-run-teacher-archive). Build it only after approval. After checking its counts, provenance and cap diagnostics, copy it once to a new working file for this run. The copy command below refuses to overwrite an existing destination. The training command saves and stops at game 2,400 for the first review.
+
+```powershell
+python -m training.build_buffer --preset m3-v1 --seed 42
+[IO.File]::Copy((Resolve-Path buffer_data/threshold_player_2_v1.sqlite3).Path, (Join-Path $PWD buffer_data/threshold_player_2_v1_run1.sqlite3))
+python -m training.train --config configs/softmin_burst_training.json --catalog-file configs/training_pool_1_21.json --archive buffer_data/threshold_player_2_v1_run1.sqlite3 --until-games 2400
+```
+
+**9 December local pilot.** Run `51284e607c9d4a728615df26bd6c0a05` uses four CUDA evaluation workers, CUDA for the learner and neural opponents, and one CPU thread on the RTX 5080 Laptop GPU. Its master seed is `20261209`. The example seed 42 could repeat a November evaluation deal. The selected seed passed the overlap check against all 500,000 historical evaluation deals, the M3 archive, and within each possible pilot training/evaluation sequence. The check covered all 32 ways admissions can change the pool before game 2,400. The pilot keeps the 90,000-game schedule and uses `--until-games 2400` to pause after the sixth evaluation and first scheduled replay refresh. The launch record contains the exact command, starting opponent IDs, verified seed checksum, working archive path, and logs. [Launch record](../results/training/m3_v1_pilot_2400/launch.json) · [Pilot config](../results/training/m3_v1_pilot_2400/pilot_config.json)
+
+### Use 1,000 games per evaluation after the pilot
+
+The pilot paused after six evaluations of 200 games each. Future soft-minimum runs use 1,000 attempts every 400 training games. With 51 equally likely opponents and three seats per game, this gives roughly 59 opponent encounters per model on average, up from 12, before caps. The extra encounters should make a weak matchup's estimate less sensitive to a few outcomes. Check the actual counts in `metrics.json`.
+
+To prepare the **same run** for its next evaluation, use PowerShell from the project root. The first two commands create a new checkpoint copy. The last command loads and saves that copy at its current game count, so it plays zero games.
+
+```powershell
+$copyDir = New-Item -ItemType Directory -Path results/training/m3_v1_eval1000 -ErrorAction Stop
+[IO.File]::Copy((Resolve-Path results/training/m3_v1_pilot_2400/run/latest.pt).Path, (Join-Path $copyDir.FullName 'latest.pt'))
+python -m training.train --resume results/training/m3_v1_eval1000/latest.pt --opponent-device cuda --evaluation-games 1000 --until-games 2400
+```
+
+Confirm that the copy's `metrics.json` shows `completed_games: 2400`, `config.evaluation_games: 1000` and six historical evaluations with `attempted_games: 200`. To run **one further block** when ready:
+
+```powershell
+python -m training.train --resume results/training/m3_v1_eval1000/latest.pt --opponent-device cuda --until-games 2800
+```
+
+The first larger evaluation is at game 2,800. The copy inherits the pilot's run ID, replay, working archive, RNG states, soft-minimum weights and epsilon schedule. Use only one copy for further training because the archive identifies promoted blocks by run ID and game number. The original checkpoint still loads its saved 200-game setting. An interrupted evaluation must finish at its saved size before you change the count.
+
+### Compare training reward temperatures on the laptop
+
+The game-2,400 checkpoint is the common starting point. The control uses a training temperature of 0.10 and the treatment uses 0.20. Both evaluations use 0.10. The preparation command checks the source hashes, makes separate checkpoint and SQLite copies and preserves the game counter and optimizer. The queue runs one trainer at a time. These are the commands for the December comparison, run once from the project root:
+
+```powershell
+python -m training.reward_comparison prepare results/training/m3_reward_ab_2400_4800
+python -m training.reward_comparison run results/training/m3_reward_ab_2400_4800
+```
+
+Read each arm's `stdout.log` for progress. Each arm runs the normal `training.train --resume` command and stops at 4,800 settled training games. The original game-2,400 evaluations remain in both histories. Six new evaluations use identical schedules, including deals and all four controllers' seeds. The schedules are saved under each arm's `evaluation_plans/`. Capped training attempts are recorded separately so each arm learns through the same number of settled games. Each arm updates its own matchup weights after each evaluation. The fixed pool prevents admissions. A strict promotion threshold of 1.5 disables promotion because the maximum placement score is 1.5.
+
+The queue writes `report.md` and `comparison.json` after the second arm finishes. To rebuild those reports without playing games, run `python -m training.reward_comparison report results/training/m3_reward_ab_2400_4800`. [Comparison design](problems_and_decisions.md#9-december-held-out-baseline-training-seats-and-cloud-trial)
+
+### Soft-minimum and burst settings
+
+| Config field | Example | Meaning |
+|---|---:|---|
+| `reward_mode_training` | `"softmin"` | Train on weighted seat outcomes. `"placement"` uses ordinary finishing points. |
+| `reward_mode_evaluation` | `"both"` | Show ordinary placement, the soft minimum, or both. Choices are `"placement"`, `"softmin"`, and `"both"`. |
+| `softmin_temperature` | 0.10 | Smaller positive values concentrate weight on the weakest matchups. At 0.10 a score gap of 0.10 gives the harder opponent about 2.72 times the weight. |
+| `training_softmin_temperature` | optional | Override the temperature used for training rewards and replay. Evaluation and burst detection use `softmin_temperature`. Older configs omit this key and use their saved temperature for both purposes. |
+| `training_matchup_window` | `1` | With the default, each opponent keeps its latest observed head-to-head score. Set this to `4` to compute each score from that rival's settled encounters across the last four valid evaluations. This changes training rewards and replay labels. Each evaluation still reports its own results. |
+| `epsilon_schedule` | `"burst_taper"` | Enable plateau-triggered bursts after the initial decay. `"linear"` keeps epsilon at its floor after decay. |
+| `burst_epsilon` | 0.20 | Chance of a random legal decision at the start of a burst. |
+| `burst_group_blocks` | 4 | Number of evaluations per comparison group and number of training blocks over which a burst tapers. |
+| `burst_confidence` | 0.95 | One-sided confidence level used to decide if the soft minimum improved. |
+| `promotion_threshold`, `promotion_softmin_threshold` | 0.40, −0.20 | Both scores must strictly exceed their thresholds to archive an evaluation. Outright wins enter demo and other settled games enter non_demo. |
+| `opponent_admission_threshold`, `admission_softmin_threshold` | 0.50, −0.10 | Both scores must strictly exceed their thresholds to admit a frozen opponent. |
+
+**What the scores mean.** Each opponent's head-to-head score is (wins minus losses) divided by settled encounters. Opponents are still sampled independently and uniformly. A duplicate counts once per seat. For training, the weakest opponent receives weight 0.5. The others' weights decrease exponentially with their score advantage. A win earns the opponent's weight, a loss deducts it, and a tie earns zero. The learner sees its normal observation and legal mask. Evaluation always plays greedily. It reports the ordinary mean placement (range −1.5 to +1.5) and, when selected, the soft minimum over the evaluated pool's head-to-head scores (range −1 to +1). These two numbers let you see whether weak matchups improved while overall placement fell. [Formula and worked example](problems_and_decisions.md#26-november-matchup-rewards-and-exploration)
+
+**What replay stores.** Each newly recorded settled terminal transition carries three pairs of catalogue ID and win, tie or loss. The stored reward is ordinary placement. On every softmin training batch, replay uses the current opponent weights to calculate the terminal reward anew. With a multi-evaluation window, a rival that finished above the learner twice in one block and below it once in another gives the learner a margin of −1/3. A rival with no settled encounters in the window receives a score of zero. Recovery reconstructs those weights from the checkpoint’s own evaluation history. An opponent outside the active pool uses the weight for a neutral score, capped at 0.5. Older rows with no comparisons use their saved rewards. New timeouts contribute no replay rows or head-to-head result. They count only in the historical timeout-adjusted score. Each evaluation uses zero for unobserved members when calculating its pool-wide soft minimum. An entirely capped evaluation has no soft minimum and cannot pass a soft-minimum threshold.
+
+**When a burst starts.** Epsilon decreases from 50% to 1% over 50,000 games. A block is 400 training games followed by 1,000 greedy evaluation attempts. The evaluation at game 50,000 closes the initial decay. The first group consists of the next four evaluations.
+
+| Game | Decision |
+|---:|---|
+| 51,600 | Keep blocks 1–4 as the first group. |
+| 53,200 | Compare blocks 5–8 with 1–4. If improvement is statistically clear, keep epsilon at 1%. Otherwise raise it to 20% and taper linearly over blocks 9–12. |
+| 54,800 | Compare blocks 9–12 with 5–8. If the improvement again fails the test, the next burst starts immediately. |
+
+The comparison repeats every 1,600 games. For each group, pool all seat encounters against each opponent actually faced in settled games, then calculate one soft minimum. Each group uses its own opponents, so a newly admitted model can influence the decision. To estimate uncertainty, the trainer draws 2,000 bootstrap samples, resampling whole games within each evaluation and keeping duplicate opponents and all three seats together. The improvement is significant if the lower one-sided 95% bound for the newer score minus the older score exceeds zero. Missing evidence of improvement, including an entirely capped group, triggers a burst. This is an estimate from the evaluation games.
+
+**Where to look in `metrics.json`.** Each evaluation's `reported_scores` contains the selected measures. The `matchups` entry records the pool, seat outcomes, counts and per-opponent scores. In softmin training, `next_training_weights` shows the weight each opponent will carry until the next evaluation. Each training game records epsilon, the actual training reward and the ordinary placement score.
+
+At a burst decision, `burst_decision` records the two group scores, the confidence bound and whether a burst started. Exact resume restores weights and the position in the cycle from saved evaluations. A continuation retains replay and starts fresh evaluation groups and neutral weights.
+
+Growing pools keep the latest qualifying checkpoint in `best.pt`. Fixed pools keep the highest ordinary mean placement. A null soft-minimum threshold disables the corresponding extra gate. The ordinary thresholds still apply.
 
 ## Choose the opponents for training
 
@@ -231,14 +316,13 @@ python -m training.train --resume results/training/growing_run/latest.pt
 Resume restores the saved pool, both buffers and all progress counters. It does
 not scan the catalogue for extra opponents or resample merely because the
 program restarted. If the saved game boundary has unfinished evaluation or
-refresh work, it completes that work before another training game. To change
-settings or the starting pool, create a new continuation stage instead.
+refresh work, it completes that work before another training game. To change the evaluation size, see [the pilot example](#use-1000-games-per-evaluation-after-the-pilot). To change the learning settings or the starting pool, create a new continuation stage.
 
 ### Admission and best-model rules
 
 At the start of each evaluation block, the runner copies the current online
 weights and records the current opponent pool. Both remain fixed throughout all
-200 evaluation attempts. Each attempt still samples three opponents independently
+evaluation attempts. Each attempt still samples three opponents independently
 from that pool. Training waits until the whole block and its processing finish.
 
 In growing mode, a model qualifies when every evaluation attempt has an outcome
@@ -261,9 +345,9 @@ and exact evaluated pool, even when an older library entry is reused.
 
 | Decision | Fixed pool | Growing pool |
 | --- | --- | --- |
-| Add a neural opponent | Never automatically | Valid evaluation mean strictly above `opponent_admission_threshold` |
+| Add a neural opponent | Never automatically | Placement strictly above `opponent_admission_threshold` and soft minimum above `admission_softmin_threshold` when set |
 | Replace `best.pt` | Highest valid mean so far; the first valid evaluation creates it | Latest valid model strictly above the admission threshold, even if an older qualifying mean was higher |
-| Add evaluation games to the archive and replay | Mean strictly above `promotion_threshold` | Same rule, independent of admission |
+| Add evaluation games to the archive and replay | Placement strictly above `promotion_threshold` and soft minimum above `promotion_softmin_threshold` when set | Same rule, independent of admission |
 
 In growing mode, `best.pt` is absent until the first qualifying evaluation. A
 qualifying model can replace it even when that model is already in the pool.
@@ -278,6 +362,24 @@ the other unchanged. Caps lower the mean through their `-1` rewards; they do not
 automatically disqualify the block.
 
 ## Refresh both buffers from the archive
+
+### Keep live replay after game 7,200
+
+The December control replaced both buffers at games 2,400, 4,800 and 7,200. After game 7,200, Bill chose to keep the experience accumulated during play until normal FIFO eviction. The soft-minimum preset now uses `"replay_refresh_interval_games": null`. Fresh runs still load the archive once, training still samples both buffers, and qualifying evaluation games still follow the run's promotion rules.
+
+For the **completed control**, use PowerShell from the current project root to prepare a separate copy. These commands stop at the saved game count and play zero games.
+
+```powershell
+$copyDir = New-Item -ItemType Directory -Path results/training/m3_control_7200_no_refresh -ErrorAction Stop
+[IO.File]::Copy((Resolve-Path results/training/m3_control_4800_to_7200/run/latest.pt).Path, (Join-Path $copyDir.FullName 'latest.pt'))
+python -m training.train --resume results/training/m3_control_7200_no_refresh/latest.pt --opponent-device cuda --disable-replay-refresh --until-games 7200
+```
+
+In the copy's `metrics.json`, check that `config.replay_refresh_interval_games` is `null`, `refresh_disabled` records the previous interval of 2,400 and the cutoff of 7,200, and `refreshes` still lists all three games. The copy retains the control's 9,336 demo and 10,664 non-demo transitions and its original absolute archive and opponent paths. Keep those files available. For this completed control, the command writes only beside the copied checkpoint. Its configured stop is still 7,200.
+
+An ordinary resume follows the schedule saved in its checkpoint. Apply the flag once to persist the change in a recovery save. If a refresh is due but unfinished, resume the same checkpoint to its saved game count with the old schedule first. Recovery verifies each historical refresh against the interval that was in force when it happened.
+
+### Runs with periodic refreshes enabled
 
 `replay_refresh_interval_games` defaults to `5000` for new configurations. This
 setting works in **both fixed and growing modes**. Set it to `None` in Python or
@@ -441,8 +543,7 @@ action selection, clip the network's raw predictions, or add another loss.
 
 For example, a calculated target of `2.9` becomes `1.5`. If the online network
 predicts `2.9` for the recorded action, MSE still sees `(2.9 - 1.5) ** 2` and
-pushes that prediction down. Normal terminal rewards and the timeout reward
-`-1` are unchanged. A nonfinite target still rejects the update; clipping does
+pushes that prediction down. Settled terminal rewards already lie inside these bounds. A nonfinite target still rejects the update; clipping does
 not conceal NaN or infinity. See the [clipping explanation](dqn_updates.md#optional-target-clipping).
 
 The ready-to-run configuration below copies the existing LayerNorm/Double-DQN
@@ -706,6 +807,7 @@ python -m training.train --config training_config.json --seed 42
 | Target updates and discount | `target_tau`, `target_update_interval`, `gamma` |
 | Number of stored examples and examples per training batch | `demo_capacity`, `non_demo_capacity`, `demo_batch_size`, `non_demo_batch_size` |
 | Evaluation frequency and when its games become training examples | `evaluation_interval_games`, `evaluation_games`, `promotion_threshold` |
+| Games evaluated in parallel and where their neural predictions run | `evaluation_workers`, `evaluation_device` |
 | Growing-pool admission and archive refresh | `opponent_pool_mode`, `opponent_admission_threshold`, `replay_refresh_interval_games` |
 | How often to save recovery and when to stop an unfinished game | `checkpoint_interval_games`, `max_actions_per_game` |
 | Random seed and CPU/GPU choice | `seed`, `device` |
@@ -723,7 +825,9 @@ The JSON file must contain the **complete** exported configuration. A dictionary
 of only the changed settings, or `dataclasses.asdict(config)` alone, is missing
 required information.
 
-New exports use configuration version 6, which adds `clip_targets`. Complete
+New exports use version 8, which adds the matchup, reward and burst settings. Older configs recover ordinary placement and linear epsilon. Version 7 added `evaluation_workers` and
+`evaluation_device`. Versions 1 through 6 load with one evaluation worker.
+Version 6 added `clip_targets`. Complete
 version-1 through version-5 records retain unclipped targets. Version 5 added
 `architecture_version` and `q_monitor_sample_size`. Complete version-1 through version-4 configurations
 select architecture 1 with monitoring disabled.
@@ -734,7 +838,7 @@ retains its saved `cpu_threads`. Version-1 records become fixed-pool
 configurations with admission threshold `0.6` and refresh **disabled**,
 preserving their earlier pool and refresh behavior. Later versions retain those
 saved settings.
-Saving a migrated configuration writes version 6; loading does not edit the
+Saving a migrated configuration writes version 8. Loading does not edit the
 original file. Do not change the version number by hand or add new fields to
 an older-format file. Load it with
 `TrainingConfig.from_dict(...)`, change settings with `dataclasses.replace`,
@@ -757,7 +861,8 @@ Each run saves the settings it actually uses inside both `metrics.json` and
 the source defaults, but that affects every later fresh run. Separate JSON files
 make it easier to keep track of each experiment. A running or resumed run keeps
 its learning settings; `--resume` does not accept a new `--config`. Device and
-CPU thread overrides are allowed as described below.
+CPU thread overrides are allowed as described below. `--evaluation-games` sets the size of future evaluation blocks.
+`--disable-replay-refresh` ends periodic archive replacement after the saved game.
 To change settings after training has finished, use
 [continuation into a new run](#continue-finished-training-with-new-settings).
 
@@ -848,7 +953,7 @@ batches and game setup, as well as the optimizer state. Results may not be
 identical across different devices or software versions. Ctrl+C keeps the last
 successfully saved checkpoint; work since that save may need to be repeated.
 An interrupted game's examples are not added to replay. Reaching the configured
-action cap is instead a scored ending, as described below. After an unexpected
+action cap is recorded separately, as described below. After an unexpected
 error, restart from the saved checkpoint rather than reusing the in-memory run,
 which may be only partly updated.
 
@@ -860,8 +965,7 @@ creates a new run with its own output folder, run ID, game history, evaluations,
 admission history, refresh schedule and best-model selection. Its `best.pt` first
 appears after a valid evaluation in fixed mode, or after a valid evaluation above
 the admission threshold in growing mode. Exact `training.train --resume` continues the existing run
-and keeps its settings and schedule; it still does not accept configuration
-changes.
+and keeps its learning settings and schedule. You can override the size of future evaluation blocks with `--evaluation-games`.
 
 From `D:\Startups`, activate the environment and continue with new settings:
 
@@ -1019,13 +1123,9 @@ batch mix (16 `demo` and 16 `non_demo` examples by default) already in RAM. The
 batch is gathered as arrays; the completed transition still signals exactly
 one update. This update is run by a **callback**:
 a function the episode collector calls and waits for before the player's next
-choice. The final transition also triggers an update, after normal scoring or
-the action cap supplies its reward and last observation, even though there is
-no next choice.
+choice. The final transition triggers an update after normal settlement.
 
-The current game's sequence of transitions is its **trajectory**. The whole
-trajectory enters RAM `non_demo` only after the game ends normally or reaches
-its action cap, even if the player won. Ordinary training does not change `demo`.
+The current game's sequence of transitions enters RAM `non_demo` after settlement, including when the focal player won. An unfinished cutoff discards the entire staged trajectory.
 These new training examples are saved in recovery checkpoints, not added to SQLite.
 
 The **online network** selects actions and learns from each update. The
@@ -1043,28 +1143,53 @@ game**. The default is 10,000 actions; your configuration can set another value.
 Each take or play counts as one action. A game that finishes normally on exactly
 the last allowed action keeps its ordinary placement reward.
 
-Otherwise the episode ends with reward **`-1` for every player** and no outright
-winner. This is a training/evaluation reward, not a change to coin balances.
-The simulator does not settle shares or reveal hidden hands at the cap.
+If play is still live, no player has a placement, winner status or learning reward. The pending action has no terminal target. The entire staged trajectory is discarded. Any optimizer updates already made during the game sampled older replay. The attempt still advances epsilon, evaluation, checkpoint and refresh schedules.
 
-The focal player's pending action becomes a terminal transition: reward `-1`,
-`done=True`, and an all-false next mask. Its next state contains the last actual
-observation, which may still show a take or play phase. DQN uses `done` to stop
-bootstrapping, so it does not need a fabricated finished board. The terminal
-callback runs once, and then the complete trajectory enters RAM `non_demo`.
-If the focal player had not acted before a very small cap, there is no focal
-transition to store or update, but the episode still has its `-1` outcome.
-
-Capped episodes count toward the training total, epsilon schedule, evaluations,
-checkpoint intervals and buffer refreshes. Training no longer stops after 100
-consecutive caps. Frozen opponents do not learn from the penalty; only the focal
-model receives training updates. The observation encoder remains at 332 inputs
-and does not include the remaining action budget.
+For training attempt N, `cap_traces/training_N.json` records the seats, deal and controller seeds, and ordered `[seat, action_id]` moves. During evaluation the equivalent file is `cap_traces/evaluation_GAME_INDEX.json`, with the training-game boundary followed by the one-based evaluation attempt. The action IDs use the recorded codec version. Metrics count caps over all attempts and give a null settled mean when every game was capped.
 
 ## Evaluation and promotion
 
-Every 200 completed training games, the runner reports their mean reward and
-evaluates a copy of the online network for 200 fresh game attempts. This copy is
+### Parallel evaluation during training
+
+Set `evaluation_workers` in your **training config JSON**. For example,
+`"evaluation_games": 200` and `"evaluation_workers": 10` play a block of
+200 games with up to ten games running at once. The worker count defaults to
+one, including when resuming older checkpoints. A continuation can set a new
+count. Learning games still run one at a time.
+
+To carry an older JSON forward, run this in Python from the project folder.
+Use the resulting file with the normal `--config` option.
+
+```python
+import json
+from dataclasses import replace
+from pathlib import Path
+from training.config import TrainingConfig
+
+source = Path("configs/clipped_training_config_against_neural_1-14_from_scratch.json")
+previous = TrainingConfig.from_dict(json.loads(source.read_text(encoding="utf-8")))
+parallel = replace(previous, evaluation_workers=10, evaluation_device="auto")
+Path("configs/parallel_training.json").write_text(
+    json.dumps(parallel.to_dict(), indent=2) + "\n", encoding="utf-8"
+)
+```
+
+With two or more workers, `"evaluation_device": "auto"` uses a shared GPU if
+available, otherwise each worker uses CPU. Use `"cpu"`, `"cuda"` or
+`"cuda:0"` to choose explicitly. This setting applies to parallel evaluations.
+With one worker the evaluator uses the existing devices of the frozen learner
+and its opponents. The learner's training device is controlled by `device`.
+
+At each evaluation, training pauses and fixes the weights and opponent pool.
+Games can finish in any order. Once all results arrive, the runner restores
+their original game order before scoring the block, appending qualifying
+trajectories to replay, or admitting a new opponent. The evaluation cap and its
+−1 reward apply in every worker. [Measured worker counts](problems_and_decisions.md#22-november-parallel-evaluation)
+
+### Scoring the evaluation block
+
+At each evaluation interval (400 training games for the soft-minimum preset, 200 for the base configuration), the runner reports the training mean and
+evaluates a copy of the online network for `evaluation_games` fresh attempts (default 1,000). This copy is
 **frozen**: its weights do not change during evaluation. It always chooses a
 legal action with the highest Q-value (greedy selection), with no exploration.
 Evaluation uses a separate random-number generator and selects opponents in
@@ -1073,15 +1198,15 @@ start of the block. Playing these evaluation games does not change the online
 weights, gradients, training RNG or replay. Afterward, qualifying results can
 change replay and, in growing mode, the opponent pool.
 
-The 200 attempts form an **evaluation block**. Every attempt contributes one
+These attempts form an **evaluation block**. Every attempt contributes one
 reward: normal placement points if it finishes, or `-1` if it reaches the action
-cap. The mean includes all 200 rewards. Caps are still counted and reported, but
+cap. The historical `timeout_adjusted_mean` includes all attempts and still drives the placement thresholds. The `settled_mean_placement` uses only actual finishes. The `placement` entry in `reported_scores` shows the settled mean. Caps are still counted and reported, but
 they do not invalidate the block or trigger replacement attempts. A block with
 caps can select a best model, admit an opponent or promote examples if its mean
 meets the corresponding rule. Other errors are raised to the caller instead
 of being converted into timeout rewards.
 
-For a valid block:
+With the default placement-only gates, a valid block follows the rules below. The combined configuration also applies the two [soft-minimum thresholds](#train-with-soft-minimum-rewards-and-exploration-bursts).
 
 - In **fixed mode**, a mean strictly above the previous best replaces `best.pt`.
   The first valid evaluation sets the best even if its mean is negative. Equal
@@ -1092,8 +1217,7 @@ For a valid block:
   with earlier pools' scores.
 - A mean **strictly greater than 0.45** qualifies for **promotion**: adding this
   block's examples to future training. Only games the focal player won outright
-  enter `demo`. Tied first place, capped games and all other outcomes enter
-  `non_demo`.
+  enter `demo`. Other settled games enter `non_demo`. A capped game supplies no transitions to either partition.
 - Those trajectories enter both the shared archive and the current RAM
   buffers. Both buffers remove their oldest examples when full. Evaluations
   that do not qualify add no examples.
@@ -1170,17 +1294,15 @@ files for individual games, or plots.
 | `pending_evaluation.json` | Temporary record of evaluation results being saved. Normally removed after the following recovery save; kept if that process is interrupted. |
 | `pending_refresh.json` | Temporary refresh record, including its sampling seed and archive row boundaries. Allows an interrupted refresh to produce the same replacement buffers on resume. |
 
-Reward means points for final placement: 1.5, 0.5, -0.5, -1.5 for first through
-fourth, with ties averaging the occupied places. A capped game instead gives
-everyone `-1`, so that outcome is not zero-sum. Reward is separate from the final
+With ordinary rewards, placement earns 1.5, 0.5, -0.5, -1.5 for first through
+fourth, with ties averaging the occupied places. An unfinished game has no placement or learning reward. Reward is separate from the final
 coin balance. Mean loss is the average loss across that game's DQN updates.
 Training and evaluation results are recorded separately.
 
 `buffer_sizes` records how many transitions are currently stored in `demo` and
 `non_demo`, not their maximum capacities. Each game's sizes are recorded after
 adding its transitions and before evaluation. Evaluation sizes are recorded
-after any promotion. Capped games have ordinary game records, including their
-`-1` reward, `capped=True`, buffer sizes and loss. New records identify their
+after any promotion. Capped games have ordinary game records, including a null reward, `capped=True`, zero inserted transitions, buffer sizes and any loss on older replay. New records identify their
 `reward_scheme`; evaluation records also include a `capped_mask` in game order,
 so a timeout can be distinguished from a normal result with reward `-1`.
 Older discarded-attempt records stay as saved.
@@ -1271,21 +1393,7 @@ normal use; do not edit or delete old transition rows between recovery attempts.
 The journal also records the refresh format: older pending refreshes retain
 their full-scan checks, while new ones check only their selected records.
 
-The timeout rule is recorded as reward scheme
-`placement_points_with_timeout_v2`. New training outcomes and evaluation blocks
-use it. Recovery records where that scheme began, using
-`reward_scheme_start_game`; `reward_scheme` identifies the current rule.
-Loading an older checkpoint keeps its learned weights, optimizer, replay and
-epsilon progress, while future games use the `-1` timeout rule. Existing metrics
-and replay rows are not rewritten. If an old evaluation was already saved in a
-pending journal or archive block, recovery finishes that block under its original
-rules before starting new evaluations. This prevents a partially committed result
-from changing meaning during recovery.
-
-A process already running when the code changes keeps its loaded behavior.
-Stop it and use the normal `training.train --resume .../latest.pt` command with
-the updated code to use the new timeout rule. Epsilon continues from that saved
-checkpoint's completed-game count; it does not restart at `epsilon_start`.
+Historical metrics, checkpoints and replay may contain terminal timeout penalties. The existing file-format reward identifiers remain readable. Recovery finishes any previously committed evaluation under its recorded rules. Newly collected caps contribute diagnostic moves and zero replay rows. The evaluation gate still uses the historical timeout-adjusted mean so existing thresholds retain their meaning.
 
 New datasets use the new reward-scheme header. Readers also accept the old
 `placement_points_v1` header. The first append of new-scheme evaluation data

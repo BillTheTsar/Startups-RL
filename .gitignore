@@ -2,6 +2,9 @@
 /buffer_data/
 /results/
 
+# Local experiment checkouts and benchmark evidence.
+/.simulator-optimization/
+
 # Keep the test suite local.
 /tests/
 

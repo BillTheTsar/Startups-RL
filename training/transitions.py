@@ -18,7 +18,7 @@ from players.base import ActionMask
 from players.neural.encoder import FlatObservationEncoder
 from simulator import Observation, PlayerId
 
-from .rewards import TIMEOUT_REWARD
+from .rewards import OpponentOutcomes, checked_outcomes
 
 
 EncodedState = tuple[float, ...]
@@ -92,8 +92,14 @@ class Transition:
     done: bool
     mask: ActionMask
     next_mask: ActionMask
+    opponent_outcomes: OpponentOutcomes | None = None
 
     def __post_init__(self) -> None:
+        if self.opponent_outcomes is not None:
+            outcomes = checked_outcomes(self.opponent_outcomes)
+            if not self.done or self.reward != 0.5 * sum(v for _, v in outcomes):
+                raise ValueError("stored comparisons must match the terminal placement reward")
+            object.__setattr__(self, "opponent_outcomes", outcomes)
         if type(self.done) is not bool:
             raise ValueError("done must be a boolean")
         mask = _mask(self.mask)
@@ -204,28 +210,16 @@ class TransitionBuilder:
         self._finished = True
         return completed
 
-    def finish_timeout(self, observation: Observation, reward: float = TIMEOUT_REWARD) -> Transition | None:
-        """End the pending choice at the action limit without faking settlement.
-
-        Encode the final actual live view, including its take/play phase and
-        visible cards. Emit done=True and an empty next mask so DQN does not
-        bootstrap from that view. Hidden hands remain hidden and the simulator
-        itself is unchanged. Return None if this player never acted; no action
-        is invented just to attach the timeout reward. Invalid input leaves the
-        pending choice intact. A second finish requires reset first.
-        """
+    def finish_timeout(self, observation: Observation) -> None:
+        """Close the builder and discard its pending choice at a live cutoff."""
         self._check_view(observation)
         if observation.phase not in ("take", "play") or (
             type(observation.current_player_id) is not int
             or observation.current_player_id not in (1, 2, 3, 4)
         ):
             raise ValueError("finish_timeout requires a live observation")
-        reward = _reward(reward)
-        state = tuple(FlatObservationEncoder.encode(observation))
-        completed = self._complete(state, TERMINAL_MASK, reward=reward, done=True)
         self._pending = None
         self._finished = True
-        return completed
 
     def _complete(self, next_state, next_mask, *, reward, done) -> Transition | None:
         if self._pending is None:

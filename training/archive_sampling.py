@@ -9,6 +9,7 @@ from random import Random
 from typing import TYPE_CHECKING
 
 from .archive import _COLUMNS, _transition
+from .dataset import _outcome_column
 
 if TYPE_CHECKING:
     from .replay import ReplayBuffer
@@ -67,11 +68,12 @@ def sample_archive_partition(
     selected = _sample_row_ids(connection, partition, bounds, capacity, selection_rng)
     # Stay below SQLite's commonly supported parameter limit and bound the
     # temporary payload allocation even for a large replay capacity.
+    outcomes = _outcome_column(connection, partition)
     for start in range(0, len(selected), 500):
         chunk = selected[start:start + 500]
         placeholders = ",".join("?" for _ in chunk)
         rows = connection.execute(
-            f"SELECT id, {_COLUMNS} FROM {partition} "
+            f"SELECT id, {_COLUMNS}, {outcomes} FROM {partition} "
             f"WHERE id IN ({placeholders}) ORDER BY id", chunk,
         ).fetchall()
         if [row[0] for row in rows] != chunk:

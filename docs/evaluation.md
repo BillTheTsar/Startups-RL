@@ -1,5 +1,7 @@
 # Evaluating automated players
 
+For seeded evaluation of a frozen recovery checkpoint, see [Concurrent games in frozen checkpoint evaluation](frozen_checkpoint_batching.md). Four games per worker is an explicit option for that evaluator.
+
 Use `evaluate.py` to compare automated players. It runs games through
 `game_loop.run_game`. Every game has **exactly four players**, chosen from a
 pool of **at least four distinct model IDs**. A model ID names a configuration,
@@ -13,6 +15,16 @@ python evaluate.py --games 1000 --seed 42 --models RandomPlayer ThresholdPlayer1
 python evaluate.py --games 1000 --seed 42 --output-root D:\EvaluationResults
 python evaluate.py --rebuild-report "results/evaluations/RUN_ID"
 ```
+
+### Held-out laptop checkpoint baseline
+
+The held-out command puts the frozen online model in all 1,000 games. It restores the recovery checkpoint's opponent identities and settings and runs greedy CUDA inference. It uses the saved action cap and evaluation worker count. The learner gets exactly 250 games in each seat. A shuffled bag of 3,000 rival seats gives each member of a 51-player pool 58 or 59 appearances. Duplicate rivals are still possible. The pilot sampled seats independently and evaluated 200 games per block.
+
+```powershell
+python -m evaluate heldout --checkpoint results/training/m3_v1_pilot_2400/run/latest.pt --seed 2026121001 --output results/evaluation/m3_v1_pilot_2400_heldout_1000
+```
+
+The output folder is created once. `manifest.json` identifies the checkpoint and opponents, `lineups.jsonl` fixes the tables and seeds before play, and `games.jsonl` records each result as it arrives. Join the two files by game number. An unfinished game retains its moves and live balances and has no winner or placement. Read `report.md` for the settled scores, whole-game uncertainty estimates, and the sensitivity to capped games. `rivals.csv` contains the comparisons for each rival. This evaluation writes only to its own output folder.
 
 With no catalogue options or `--models`, the pool contains all built-in
 rule-based models. Use `--list-models` to see their IDs. Ranking configurations have IDs such as
@@ -80,8 +92,8 @@ selects a further subset, which must still contain at least four distinct IDs.
 The `--list-models` command lists the catalogue selected by `--catalog-file`;
 `python -m players.catalogue --list-models` lists the larger available library.
 
-Neural opponents use CPU by default. Add `--opponent-device cuda` or
-`--opponent-device auto` to change where their fixed networks run:
+With one worker, neural opponents use CPU by default. With multiple workers
+they use CUDA when available and CPU otherwise. You can select the device explicitly:
 
 ```powershell
 python evaluate.py --catalog-file configs/evaluation_pool.json --games 1000 --seed 42 --opponent-device cuda
@@ -121,6 +133,32 @@ The gameplay call chain is `evaluate.py` -> `evaluation.evaluate()` ->
 `game_loop.run_game()`. Rebuilding reports reads saved outcomes without running games.
 
 ## Sampling and reproducibility
+
+### Run several games at once
+
+```powershell
+python -m evaluate --games 500000 --catalog-file configs/training_pool_1_21.json --evaluation-workers 10 --seed 42 --max-actions 1000 --progress-every 10000
+```
+
+`--evaluation-workers 10` keeps up to ten games in flight. Each free worker
+starts the next game immediately. The coordinator assigns game numbers and
+random seeds before dispatch, and counts completed games as results arrive.
+SQLite accepts results in completion order. Even an interrupted run can
+rebuild its report if game 11 finished while game 3 was still playing.
+
+On CUDA, one service holds the neural models. It batches ready observations
+for the same model and returns each prediction to the game that requested it.
+Rule-based decisions still run in the game workers. Add `--opponent-device cpu`
+to use local CPU inference in each worker. The default worker count is one.
+With parallel CPU evaluation, custom Python factories must be importable by
+spawned workers. The shared CUDA service supports exported neural players.
+
+Using the same seed and pool gives the same game setups at every worker count.
+Changing the device or GPU batch shape can change floating-point rounding,
+which can matter when two legal actions have nearly identical Q-values.
+See the [timings on the mixed pool](problems_and_decisions.md#22-november-parallel-evaluation).
+
+### How games are sampled
 
 For each game, four different models are randomly assigned to seats P1..P4.
 Every possible ordered lineup is equally likely; a model cannot appear twice
@@ -166,11 +204,7 @@ Two tied first-place players each get +1; two tied second-place players each
 get 0; four tied players each get 0. The points in each normally settled game
 sum to zero.
 
-A game that reaches its action cap instead gives **`-1` to all four players**,
-for a total of `-4`. It has no outright winner and no ranked placement. This is
-an explicit timeout outcome; no final coin settlement or hidden-hand reveal is
-invented. It is included in appearances and mean points, so repeated timeouts
-lower a model's leaderboard score.
+An unfinished game has no winner or placement. Each capped appearance contributes -1 to the historical adjusted mean used for ranking. The separate settled mean uses final placements from games that finished. Both measures and the cap rate are reported.
 
 The leaderboard shows total points but sorts by **mean points per appearance**
 (total points divided by games played), because models may play different numbers
@@ -287,11 +321,12 @@ Each game record contains the game number and seed, the model in each seat,
 starting seat, deck/player seeds, four coin balances, action count, and a
 `capped` flag. For a normal ending, those balances are final settled scores.
 For a timeout, they are the public balances when play stopped, and the scorer
-uses `-1` points for everyone instead of ranking those balances.
+uses `-1` only in the historical timeout-adjusted mean. New capped records include `moves`, an ordered list of `[seat, action_id]` pairs. Use the saved deal seed, starter and action codec to reconstruct the moves. Older records may have no move trace.
 Records use JSON inside SQLite to preserve 64-bit unsigned seeds exactly; these
 can exceed SQLite's signed-integer range. The game number uniquely identifies
-the database record. Reading checks that game numbers are consecutive and that
-saved counts match.
+the database record. Reading checks that game numbers are within the requested
+range and that saved counts match. A completed run must contain every game.
+Serial archives also require consecutive numbers in a partial run.
 
 New manifests use evaluation version 2 and record the timeout reward, absence of
 timeout placement credit, and exclusion of timeouts from head-to-head results.
@@ -300,9 +335,9 @@ without a `capped` field still rebuild as originally scored; old reports are not
 reinterpreted as if timeout outcomes had been saved.
 
 Reports show the total number of games ended at the cap and a `Capped` count for
-each model. Summary JSON contains top-level `capped_games`; model and position
+each model. Summary JSON contains top-level `capped_games` and `cap_rate` (caps divided by attempts); model and position
 statistics include `capped_games` and `capped_rate`. CSV exports include the same
-counts and rates. Their denominators include all appearances, so timeout rates,
+counts and rates. The settled mean excludes every cap and is unavailable when there are no settled games. The historical mean includes the timeout adjustment. Win and placement rates keep their original denominators, which include all appearances, so timeout rates,
 win rates and placement distributions describe the same set of games.
 
 ## Incremental saving and recovery
@@ -313,7 +348,7 @@ its own timer and SQLite connection. The timer does not wait for another game
 to finish or for the game's asyncio loop to give other work a turn. Normal
 completion, Ctrl+C, and handled game errors save the remaining completed outcomes
 and the final status. A game interrupted by an error or Ctrl+C has no result.
-A game ended by the configured action cap does have its `-1` timeout outcome.
+A cap produces a diagnostic record and contributes to the timeout-adjusted mean.
 
 Each batch and its saved-game count are saved in one transaction, so they succeed
 or fail together. SQLite uses rollback journaling (a recovery file for interrupted
@@ -391,7 +426,8 @@ You can supply synchronous callbacks (ordinary functions, not async functions):
 - `on_start(manifest)` runs before any game is constructed.
 - `on_game(record)` receives each completed game after its result has been added
   to the statistics.
-- `check_status()` runs before each game and after each action.
+- In serial play, `check_status()` runs before each game and after each action.
+  In parallel play the coordinator checks while waiting for game results.
 
 The command-line interface uses these callbacks to initialize `RunArchive`,
 queue outcomes with `append`, and check background errors with `check`. It calls

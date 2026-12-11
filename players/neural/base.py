@@ -125,6 +125,10 @@ class NeuralPlayer(Player):
 
         encoded = self.observation_encoder(observation)
         output = self.model(encoded)
+        return self._greedy_id(legal_ids, output)
+
+    @staticmethod
+    def _greedy_id(legal_ids, output):
         try:
             values = tuple(output)
         except TypeError as error:

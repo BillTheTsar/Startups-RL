@@ -42,6 +42,10 @@ class TrainingConfig:
     It does not create parallel games or change the learning schedule. The
     training entry points apply it before loading models or starting play.
 
+    evaluation_workers is the maximum number of games in flight during a
+    frozen evaluation. With multiple workers, evaluation_device selects CPU
+    inference in workers or a shared CUDA service. Auto prefers CUDA.
+
     algorithm selects how nonterminal training targets are calculated: ordinary
     DQN uses the target network's legal maximum; Double DQN selects the next
     legal action with the online network and evaluates it with the target.
@@ -62,7 +66,12 @@ class TrainingConfig:
     The monitor samples replay independently of training and does not update it.
     """
 
-    VERSION: ClassVar[int] = 6
+    VERSION: ClassVar[int] = 8
+    _VERSION_8_FIELDS: ClassVar[frozenset[str]] = frozenset({
+        "reward_mode_training", "reward_mode_evaluation", "softmin_temperature",
+        "epsilon_schedule", "burst_epsilon", "burst_group_blocks", "burst_confidence",
+        "promotion_softmin_threshold", "admission_softmin_threshold",
+    })
     _VERSION_2_FIELDS: ClassVar[frozenset[str]] = frozenset({
         "opponent_pool_mode", "opponent_admission_threshold",
         "replay_refresh_interval_games",
@@ -71,6 +80,7 @@ class TrainingConfig:
     _VERSION_4_FIELDS: ClassVar[frozenset[str]] = frozenset({"algorithm"})
     _VERSION_5_FIELDS: ClassVar[frozenset[str]] = frozenset({"architecture_version", "q_monitor_sample_size"})
     _VERSION_6_FIELDS: ClassVar[frozenset[str]] = frozenset({"clip_targets"})
+    _VERSION_7_FIELDS: ClassVar[frozenset[str]] = frozenset({"evaluation_workers", "evaluation_device"})
     NETWORK_LAYERS: ClassVar[tuple[int, ...]] = (332, 256, 256, 128, 41)
     OPTIMIZER: ClassVar[str] = "AdamW"
     LOSS: ClassVar[str] = "mse"
@@ -85,7 +95,7 @@ class TrainingConfig:
     epsilon_decay_games: int = 10_000
     training_games: int = 10_000
     evaluation_interval_games: int = 200
-    evaluation_games: int = 200
+    evaluation_games: int = 1_000
     checkpoint_interval_games: int = 200
     promotion_threshold: float = 0.45
     opponent_pool_mode: Literal["fixed", "growing"] = "fixed"
@@ -103,8 +113,35 @@ class TrainingConfig:
     architecture_version: int = 1
     q_monitor_sample_size: int | None = None
     clip_targets: bool = False
+    evaluation_workers: int = 1
+    evaluation_device: str = "auto"
+    reward_mode_training: Literal["placement", "softmin"] = "placement"
+    reward_mode_evaluation: Literal["placement", "softmin", "both"] = "placement"
+    softmin_temperature: float = 0.1
+    epsilon_schedule: Literal["linear", "burst_taper"] = "linear"
+    burst_epsilon: float = 0.20
+    burst_group_blocks: int = 4
+    burst_confidence: float = 0.95
+    promotion_softmin_threshold: float | None = None
+    admission_softmin_threshold: float | None = None
+    # When omitted, version-8 checkpoints use softmin_temperature for both roles.
+    training_softmin_temperature: float | None = None
+    # Count settled rival seats across this many recent valid evaluation blocks.
+    training_matchup_window: int = 1
 
     def __post_init__(self) -> None:
+        _positive_integer(self.training_matchup_window, "training_matchup_window")
+        if self.reward_mode_training not in ("placement", "softmin"):
+            raise ValueError("reward_mode_training must be placement or softmin")
+        if self.reward_mode_evaluation not in ("placement", "softmin", "both"):
+            raise ValueError("reward_mode_evaluation must be placement, softmin or both")
+        if self.epsilon_schedule not in ("linear", "burst_taper"):
+            raise ValueError("epsilon_schedule must be linear or burst_taper")
+        _positive_integer(self.burst_group_blocks, "burst_group_blocks")
+        for name in ("promotion_softmin_threshold", "admission_softmin_threshold"):
+            value = getattr(self, name)
+            if value is not None and (type(value) not in (float, int) or not -1 <= value <= 1):
+                raise ValueError(f"{name} must be null or between -1 and 1")
         if type(self.clip_targets) is not bool:
             raise ValueError("clip_targets must be a boolean")
         if type(self.architecture_version) is not int or self.architecture_version not in (1, 2):
@@ -115,7 +152,7 @@ class TrainingConfig:
             raise ValueError("algorithm must be dqn or double_dqn")
         for name in (
             "target_update_interval", "epsilon_decay_games", "training_games",
-            "evaluation_interval_games", "evaluation_games", "checkpoint_interval_games",
+            "evaluation_interval_games", "evaluation_games", "evaluation_workers", "checkpoint_interval_games",
             "max_actions_per_game", "demo_capacity", "non_demo_capacity",
             "demo_batch_size", "non_demo_batch_size", "cpu_threads",
         ):
@@ -127,7 +164,7 @@ class TrainingConfig:
         for name in (
             "learning_rate", "weight_decay", "gamma", "target_tau",
             "epsilon_start", "epsilon_end", "promotion_threshold",
-            "opponent_admission_threshold",
+            "opponent_admission_threshold", "softmin_temperature", "burst_epsilon", "burst_confidence",
         ):
             value = getattr(self, name)
             if type(value) not in (int, float):
@@ -141,6 +178,16 @@ class TrainingConfig:
             object.__setattr__(self, name, value)
         if self.learning_rate <= 0:
             raise ValueError("learning_rate must be positive")
+        if self.softmin_temperature <= 0 or not .5 < self.burst_confidence < 1:
+            raise ValueError("temperature must be positive and burst confidence strictly between .5 and 1")
+        training_tau = self.training_softmin_temperature
+        if training_tau is not None and (type(training_tau) not in (float, int)
+                                         or not isfinite(training_tau) or training_tau <= 0):
+            raise ValueError("training_softmin_temperature must be finite and positive")
+        if not 0 < self.burst_epsilon <= 1 or (
+            self.epsilon_schedule == "burst_taper" and self.burst_epsilon <= self.epsilon_end
+        ):
+            raise ValueError("burst_epsilon must be in (0, 1] and above epsilon_end for bursts")
         if self.weight_decay < 0:
             raise ValueError("weight_decay cannot be negative")
         if not 0 <= self.gamma <= 1:
@@ -159,6 +206,19 @@ class TrainingConfig:
             raise ValueError("seed must be an integer or None")
         if not isinstance(self.device, str) or re.fullmatch(r"auto|cpu|cuda(?::[0-9]+)?", self.device) is None:
             raise ValueError("device must be auto, cpu, cuda, or cuda:<index>")
+        if not isinstance(self.evaluation_device, str) or re.fullmatch(r"auto|cpu|cuda(?::[0-9]+)?", self.evaluation_device) is None:
+            raise ValueError("evaluation_device must be auto, cpu, cuda, or cuda:<index>")
+
+    @property
+    def training_reward_scheme(self):
+        from .rewards import REWARD_SCHEME, SOFTMIN_REWARD_SCHEME
+        return SOFTMIN_REWARD_SCHEME if self.reward_mode_training == "softmin" else REWARD_SCHEME
+
+    @property
+    def tracks_matchups(self) -> bool:
+        return (self.reward_mode_training == "softmin" or self.reward_mode_evaluation != "placement"
+                or self.epsilon_schedule == "burst_taper" or self.promotion_softmin_threshold is not None
+                or self.admission_softmin_threshold is not None)
 
     @property
     def batch_size(self) -> int:
@@ -181,6 +241,11 @@ class TrainingConfig:
 
     def to_dict(self) -> dict[str, object]:
         """Return fresh JSON-compatible settings plus encoder/model format metadata."""
+        settings = asdict(self)
+        if self.training_matchup_window == 1:
+            del settings["training_matchup_window"]
+        if self.training_softmin_temperature is None:
+            del settings["training_softmin_temperature"]
         return {
             "config_version": self.VERSION,
             "network_layers": list(self.NETWORK_LAYERS),
@@ -188,12 +253,12 @@ class TrainingConfig:
             "loss": self.LOSS,
             "observation_encoding": FlatObservationEncoder.metadata(),
             "action_codec_version": ActionCodec.VERSION,
-            **asdict(self),
+            **settings,
         }
 
     @classmethod
     def from_dict(cls, values: dict[str, object]) -> "TrainingConfig":
-        """Restore version 6 or migrate a complete version-1 through version-5 record.
+        """Restore version 8 or migrate a complete earlier configuration.
 
         Version 1 predates growing pools and periodic replay replacement. It
         loads with fixed opponents, admission threshold 0.6 and refresh disabled
@@ -203,17 +268,29 @@ class TrainingConfig:
         architecture version 1, preserving their original parameter layout, and
         leave optional Q monitoring disabled.
         Versions 1 through 5 leave target clipping disabled. Saving any restored
-        record writes version 6. Missing, mixed-version and unknown fields are rejected;
+        record writes version 8. Versions through 6 use a single evaluation worker.
+        Versions through 7 use placement rewards and linear exploration.
+        Missing, mixed-version and unknown fields are rejected;
         the input is never edited. Parsing does not itself change PyTorch's
         runtime settings.
         """
         if not isinstance(values, dict):
             raise ValueError("configuration must be a dictionary")
         version = values.get("config_version")
-        if type(version) is not int or version not in (1, 2, 3, 4, 5, cls.VERSION):
+        if type(version) is not int or not 1 <= version <= cls.VERSION:
             raise ValueError("incompatible configuration metadata: config_version")
         names = {item.name for item in fields(cls)}
         expected = cls().to_dict()
+        if version == 8 and "training_matchup_window" in values:
+            expected["training_matchup_window"] = 1
+        if version == 8 and "training_softmin_temperature" in values:
+            expected["training_softmin_temperature"] = None
+        if version < 8:
+            for name in cls._VERSION_8_FIELDS:
+                del expected[name]
+        if version < 7:
+            for name in cls._VERSION_7_FIELDS:
+                del expected[name]
         if version < 6:
             for name in cls._VERSION_6_FIELDS:
                 del expected[name]

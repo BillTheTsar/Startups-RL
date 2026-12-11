@@ -1,17 +1,18 @@
 """Collect one focal player's decisions through the existing game loop."""
 
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from random import Random
+from action_codec import ActionCodec
 
 from evaluation import DEFAULT_MAX_ACTIONS, PlayerFactory
 from game_loop import GameResult, GameStep, run_game
 from players.base import ActionMask, Player, PlayerKind
-from players.catalogue import ModelSpec
+from players.catalogue import ModelSpec, opponent_id
 from players.rule_based.registry import OpponentSpec, RULE_BASED_OPPONENTS
 from simulator import Observation, PlayerId, Simulator
 
-from .rewards import EpisodeOutcome, get_episode_outcome, get_timeout_outcome
+from .rewards import EpisodeOutcome, OpponentOutcomes, get_episode_outcome, get_timeout_outcome
 from .transitions import Transition, TransitionBuilder
 
 
@@ -25,14 +26,16 @@ class Episode:
     simulator: Simulator
     players: tuple[Player, ...]
     focal_player_id: PlayerId
+    opponent_ids: tuple[str, ...] = ()
+    plan: "EpisodePlan | None" = None
 
 
 @dataclass(frozen=True)
 class EpisodeResult:
     """A normally settled or capped game's complete focal training episode.
 
-    A capped ending has reward -1, capped=True and game_result=None because no
-    coin settlement occurred. final_observation is the player's actual last
+    A capped ending has no reward or replay transitions. Its trace contains
+    all four seats' moves for diagnosis. final_observation is the player's last
     live view; its phase is not rewritten to finished. Normal endings retain
     their official GameResult. A focal seat that never acted has no transitions.
     """
@@ -43,6 +46,8 @@ class EpisodeResult:
     action_count: int
     capped: bool = False
     final_observation: Observation | None = None
+    opponent_outcomes: OpponentOutcomes | None = None
+    cap_trace: dict | None = None
 
 
 class EpisodeLimitExceeded(RuntimeError):
@@ -58,6 +63,37 @@ class _EpisodeCapReached(RuntimeError):
 
     def __init__(self, observation: Observation) -> None:
         self.observation = observation
+
+
+@dataclass(frozen=True)
+class EpisodePlan:
+    focal_id: PlayerId
+    starting_id: PlayerId
+    opponent_indices: tuple[int, ...]
+    deck_seed: int
+    player_seeds: tuple[int, ...]
+
+
+def make_episode_plan(rng, opponents):
+    """Consume the historical sequence of draws before dispatching the game."""
+    focal = rng.choice(Simulator.PLAYER_IDS)
+    starter = rng.choice(Simulator.PLAYER_IDS)
+    indices = tuple(opponents.index(rng.choice(opponents)) for _ in range(3))
+    return EpisodePlan(focal, starter, indices, rng.getrandbits(64),
+                       tuple(rng.getrandbits(64) for _ in Simulator.PLAYER_IDS))
+
+
+def episode_from_plan(focal_factory, plan, opponents):
+    sampled = iter(opponents[i] for i in plan.opponent_indices)
+    simulator = Simulator(seed=plan.deck_seed, starting_player_id=plan.starting_id)
+    players = tuple(
+        focal_factory(pid, seed=seed) if pid == plan.focal_id else next(sampled).create(pid, seed=seed)
+        for pid, seed in zip(Simulator.PLAYER_IDS, plan.player_seeds)
+    )
+    if any(not isinstance(player, Player) or player.player_id != pid for pid, player in zip(Simulator.PLAYER_IDS, players)):
+        raise ValueError("factories must return a fresh Player for the requested seat")
+    return Episode(simulator, players, plan.focal_id,
+                   tuple(opponent_id(opponents[i]) for i in plan.opponent_indices), plan)
 
 
 def create_episode(
@@ -79,20 +115,7 @@ def create_episode(
     if not opponents or any(not isinstance(item, (OpponentSpec, ModelSpec)) for item in opponents):
         raise ValueError("opponents must contain a nonempty sequence of OpponentSpec or ModelSpec entries")
     rng = Random() if rng is None else rng
-    focal_id = rng.choice(Simulator.PLAYER_IDS)
-    starting_id = rng.choice(Simulator.PLAYER_IDS)
-    sampled = iter(rng.choice(opponents) for _ in range(3))
-    # Resolve all opponent draws before consuming controller/deck seeds.
-    sampled = iter(tuple(sampled))
-    simulator = Simulator(seed=rng.getrandbits(64), starting_player_id=starting_id)
-    players = tuple(
-        focal_factory(pid, seed=rng.getrandbits(64)) if pid == focal_id
-        else next(sampled).create(pid, seed=rng.getrandbits(64))
-        for pid in Simulator.PLAYER_IDS
-    )
-    if any(not isinstance(player, Player) or player.player_id != pid for pid, player in zip(Simulator.PLAYER_IDS, players)):
-        raise ValueError("factories must return a fresh Player for the requested seat")
-    return Episode(simulator, players, focal_id)
+    return episode_from_plan(focal_factory, make_episode_plan(rng, opponents), opponents)
 
 
 class _RecordingPlayer(Player):
@@ -136,21 +159,20 @@ class _RecordingPlayer(Player):
 async def collect_episode(
     episode: Episode, *, max_actions: int = DEFAULT_MAX_ACTIONS,
     on_transition: TransitionCallback | None = None,
+    check_status: Callable[[], None] | None = None,
 ) -> EpisodeResult:
     """Finish normally or at the action cap, then close the focal trajectory.
 
     Reuse run_game's masks, observations, callbacks, and Simulator validation.
     Other seats may use the identical strategy: only focal_player_id is recorded.
     At the cap, accept a genuinely terminal step with its normal outcome.
-    Otherwise end this training episode with reward -1 and no outright winner.
-    The live simulator is not settled, its coin balances stay unchanged, and
-    players do not learn opponents' hidden hands. Return capped=True and the
-    final actual view; every recorded action still has one complete transition.
+    Otherwise return the live view and ordered diagnostic moves. Discard all
+    staged transitions, including the pending action.
 
     An optional callable returning an awaitable receives each completed focal
     transition exactly once. Await intermediate callbacks before
     the next focal action is selected, so that choice can use updated weights.
-    Await the terminal callback after normal settlement or a timeout ending.
+    Await the terminal callback only after normal settlement.
     No callback runs for the initial decision or an incomplete pending action;
     callbacks do not request additional observations or run for other seats.
 
@@ -173,27 +195,47 @@ async def collect_episode(
     recorder = _RecordingPlayer(focal[0], on_transition)
     players = tuple(recorder if player is focal[0] else player for player in episode.players)
     action_count = 0
+    moves = []
 
     async def count_step(step: GameStep) -> None:
         nonlocal action_count
+        if check_status is not None:
+            check_status()
         action_count += 1
+        moves.append((step.player_id, ActionCodec.encode(step.action)))
         if action_count >= max_actions and step.after.phase != "finished":
             raise _EpisodeCapReached(step.after)
 
+    outcomes = None
     try:
         result = await run_game(episode.simulator, players, viewer_id=episode.focal_player_id, on_step=count_step)
     except _EpisodeCapReached as ending:
-        result = None
-        capped = True
-        final_observation = ending.observation
-        outcome = get_timeout_outcome()
-        terminal = recorder.builder.finish_timeout(final_observation, outcome.reward)
+        recorder.builder.finish_timeout(ending.observation)
+        ids = iter(episode.opponent_ids)
+        trace = {
+            "focal_seat": episode.focal_player_id,
+            "seats": [p.name if p.player_id == episode.focal_player_id else next(ids, p.name)
+                      for p in sorted(players, key=lambda p: p.player_id)],
+            "starter": moves[0][0], "moves": moves, "action_codec_version": ActionCodec.VERSION,
+        }
+        if episode.plan is not None:
+            trace.update(deck_seed=episode.plan.deck_seed, player_seeds=episode.plan.player_seeds)
+        return EpisodeResult((), get_timeout_outcome(), None, action_count, capped=True,
+                             final_observation=ending.observation, cap_trace=trace)
     else:
         capped = False
         final_observation = result.final_observation
         outcome = get_episode_outcome(dict(result.scores), episode.focal_player_id)
         terminal = recorder.builder.finish_episode(final_observation, outcome.reward)
+        if episode.opponent_ids:
+            scores = dict(result.scores)
+            own = scores[episode.focal_player_id]
+            others = (scores[pid] for pid in Simulator.PLAYER_IDS if pid != episode.focal_player_id)
+            outcomes = tuple((key, int(own > other) - int(own < other))
+                             for key, other in zip(episode.opponent_ids, others, strict=True))
+            if terminal is not None:
+                terminal = replace(terminal, opponent_outcomes=outcomes)
     if terminal is not None:
         await recorder.record_transition(terminal)
     return EpisodeResult(tuple(recorder.transitions), outcome, result, action_count,
-                         capped=capped, final_observation=final_observation)
+                         capped=capped, final_observation=final_observation, opponent_outcomes=outcomes)

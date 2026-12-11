@@ -28,7 +28,8 @@ def _percent(value: float | None) -> str:
 
 def _stat_row(stats: Statistics) -> tuple[str, ...]:
     return (
-        str(stats.appearances), str(stats.capped_games), _number(stats.total_points), _number(stats.mean_points), str(stats.outright_wins),
+        str(stats.appearances), str(stats.capped_games), _number(stats.total_points), _number(stats.mean_points),
+        _number(stats.settled_mean_points), str(stats.outright_wins),
         _percent(stats.outright_win_rate), *map(_percent, stats.placement_distribution),
     )
 
@@ -39,13 +40,13 @@ def format_report(result: EvaluationResult) -> str:
     lines = [f"Completed games: {result.completed_games} / {result.manifest['num_games']}",
              f"Ended at action cap: {result.capped_games}", "Model key:"]
     lines.extend(f"  {labels[model.model_id]} = {model.model_id}" for model in result.models)
-    headers = ("Model", "Games", "Capped", "Total pts", "Mean pts", "Outright wins", "Win rate", "1st", "2nd", "3rd", "4th")
+    headers = ("Model", "Games", "Capped", "Total pts", "Adjusted mean", "Settled mean", "Outright wins", "Win rate", "1st", "2nd", "3rd", "4th")
     ranked = sorted(result.models, key=lambda model: (
         model.overall.mean_points is None,
         -(model.overall.mean_points or 0), model.model_id,
     ))
     timeout_description = (
-        "Timeouts score -1 each, with no placement credit; placement rates use all games."
+        "Adjusted mean includes -1 per cap. Settled mean excludes caps. Placement rates use all appearances."
         if result.manifest.get("evaluation_version", 1) >= 2
         else "This legacy run scored only normally finished games."
     )
@@ -53,7 +54,7 @@ def format_report(result: EvaluationResult) -> str:
         "", "Overall results (sorted by mean points)",
         _table(headers, [(labels[model.model_id], *_stat_row(model.overall)) for model in ranked]),
         "Win rate counts unique first-place finishes only; tied places split placement credit.",
-        timeout_description,
+        timeout_description, f"Cap rate over all attempts: {_percent(result.capped_games / result.completed_games if result.completed_games else None)}",
         "", "Normalized head-to-head: row versus column; positive favors the row",
         "(wins - losses) / normally finished shared games, including ties; timeouts excluded.",
         "N/A = no normally finished shared game; diagonal = 0.",
@@ -72,7 +73,8 @@ def format_report(result: EvaluationResult) -> str:
 
 def _statistics_json(statistics: Statistics) -> dict:
     return {
-        **asdict(statistics), "mean_points": statistics.mean_points,
+        **asdict(statistics), "mean_points": statistics.mean_points, "timeout_adjusted_mean": statistics.mean_points,
+        "settled_mean_points": statistics.settled_mean_points,
         "outright_win_rate": statistics.outright_win_rate,
         "placement_distribution": statistics.placement_distribution,
         "capped_rate": statistics.capped_rate,
@@ -87,6 +89,7 @@ def summary_data(saved: SavedRun) -> dict:
         "run": saved.metadata,
         "completed_games": result.completed_games,
         "capped_games": result.capped_games,
+        "cap_rate": result.capped_games / result.completed_games if result.completed_games else None,
         "models": [{"model_id": model.model_id, "overall": _statistics_json(model.overall),
                     "by_position": [{"position": position, **_statistics_json(statistics)}
                                     for position, statistics in enumerate(model.by_position, start=1)]}
@@ -107,7 +110,7 @@ def _csv_text(headers, rows) -> str:
 
 def _csv_statistics(statistics: Statistics) -> tuple:
     return (statistics.appearances, statistics.capped_games, statistics.capped_rate,
-            statistics.total_points, statistics.mean_points,
+            statistics.total_points, statistics.mean_points, statistics.settled_mean_points,
             statistics.outright_wins, statistics.outright_win_rate,
             *statistics.placement_counts, *statistics.placement_distribution)
 
@@ -130,7 +133,7 @@ def export_reports(saved: SavedRun) -> None:
     interruption leaves reports from different snapshots. No replay is involved.
     """
     result = saved.result
-    common = ("appearances", "capped_games", "capped_rate", "total_points", "mean_points", "outright_wins", "outright_win_rate",
+    common = ("appearances", "capped_games", "capped_rate", "total_points", "mean_points", "settled_mean_points", "outright_wins", "outright_win_rate",
               "first_credit", "second_credit", "third_credit", "fourth_credit",
               "first_rate", "second_rate", "third_rate", "fourth_rate")
     provenance = (saved.metadata["run_id"], saved.metadata["status"], result.completed_games,

@@ -21,6 +21,7 @@ from players.neural.encoder import FlatObservationEncoder
 
 from .config import TrainingConfig, _positive_integer
 from .dataset import Partition
+from .rewards import checked_outcomes
 from .transitions import Transition
 
 if TYPE_CHECKING:
@@ -61,6 +62,7 @@ class ReplayBuffer:
         self._states = array("f", [0.0]) * (capacity * self._STATE_SIZE)
         self._next_states = array("f", [0.0]) * (capacity * self._STATE_SIZE)
         self._rewards = array("d", [0.0]) * capacity
+        self._outcomes = {}
         self._actions = bytearray(capacity)
         self._done = bytearray(capacity)
         self._masks = bytearray(capacity * self._MASK_SIZE)
@@ -102,6 +104,10 @@ class ReplayBuffer:
         self._states[state_start:state_start + self._STATE_SIZE] = array("f", transition.state)
         self._next_states[state_start:state_start + self._STATE_SIZE] = array("f", transition.next_state)
         self._rewards[slot] = transition.reward
+        if transition.opponent_outcomes is None:
+            self._outcomes.pop(slot, None)
+        else:
+            self._outcomes[slot] = transition.opponent_outcomes
         self._actions[slot] = transition.action_id
         self._done[slot] = transition.done
         self._masks[mask_start:mask_start + self._MASK_SIZE] = bytes(transition.mask)
@@ -149,6 +155,7 @@ class ReplayBuffer:
             bool(self._done[slot]),
             tuple(bool(value) for value in self._masks[mask_start:mask_start + self._MASK_SIZE]),
             tuple(bool(value) for value in self._next_masks[mask_start:mask_start + self._MASK_SIZE]),
+            self._outcomes.get(slot),
         )
 
     def __iter__(self) -> Iterator[Transition]:
@@ -173,7 +180,7 @@ class ReplayBuffer:
             raise ValueError("batch_size exceeds the number of available transitions")
         return tuple(self[index] for index in self._rng.sample(range(self._size), batch_size))
 
-    def sample_arrays(self, batch_size: int) -> "ArrayBatch":
+    def sample_arrays(self, batch_size: int, weights=None) -> "ArrayBatch":
         """Sample the same rows as sample(), directly into owned NumPy arrays.
 
         Draw the same logical indices with the same private RNG progression,
@@ -186,9 +193,9 @@ class ReplayBuffer:
         _positive_integer(batch_size, "batch_size")
         if batch_size > self._size:
             raise ValueError("batch_size exceeds the number of available transitions")
-        return self._gather_arrays(self._rng.sample(range(self._size), batch_size))
+        return self._gather_arrays(self._rng.sample(range(self._size), batch_size), weights)
 
-    def arrays_at(self, indices) -> "ArrayBatch":
+    def arrays_at(self, indices, weights=None) -> "ArrayBatch":
         """Copy specified chronological rows without consuming the replay RNG.
 
         This supports diagnostic sampling independently of training. Zero means
@@ -199,9 +206,9 @@ class ReplayBuffer:
         indices = tuple(indices)
         if not indices or any(type(index) is not int or not 0 <= index < self._size for index in indices):
             raise ValueError("indices must be nonempty in-range chronological integers")
-        return self._gather_arrays(indices)
+        return self._gather_arrays(indices, weights)
 
-    def _gather_arrays(self, indices) -> "ArrayBatch":
+    def _gather_arrays(self, indices, weights=None) -> "ArrayBatch":
         """Gather already validated logical indices into owned arrays."""
         import numpy as np
         from .batches import ArrayBatch
@@ -211,10 +218,16 @@ class ReplayBuffer:
         )
         # Advanced indexing copies each selection instead of returning a view
         # into the mutable compact ring. Only action IDs need a dtype change.
+        rewards = np.frombuffer(self._rewards, dtype=np.float64)[slots]
+        if weights is not None:
+            for index, slot in enumerate(slots):
+                outcomes = self._outcomes.get(slot)
+                if outcomes is not None:
+                    rewards[index] = weights.reward(outcomes)
         return ArrayBatch._from_replay(
             states=np.frombuffer(self._states, dtype=np.float32).reshape(self._capacity, self._STATE_SIZE)[slots],
             actions=np.frombuffer(self._actions, dtype=np.uint8)[slots].astype(np.int64),
-            rewards=np.frombuffer(self._rewards, dtype=np.float64)[slots],
+            rewards=rewards,
             next_states=np.frombuffer(self._next_states, dtype=np.float32).reshape(self._capacity, self._STATE_SIZE)[slots],
             done=np.frombuffer(self._done, dtype=np.bool_)[slots],
             masks=np.frombuffer(self._masks, dtype=np.bool_).reshape(self._capacity, self._MASK_SIZE)[slots],
@@ -259,6 +272,8 @@ class ReplayBuffer:
             "masks": byte_values(self._masks, self._MASK_SIZE),
             "next_masks": byte_values(self._next_masks, self._MASK_SIZE),
             "rng_state": self._rng.getstate(),
+            **({"terminal_outcomes": {i: self._outcomes[self._slot(i)] for i in range(self._size)
+                                      if self._slot(i) in self._outcomes}} if self._outcomes else {}),
         }
 
     @classmethod
@@ -272,7 +287,7 @@ class ReplayBuffer:
         expected = {"format_version", "byte_order", "observation_encoding", "action_codec_version",
                     "capacity", "size", "states", "next_states", "rewards", "actions",
                     "done", "masks", "next_masks", "rng_state"}
-        if not isinstance(state, dict) or set(state) != expected:
+        if not isinstance(state, dict) or set(state) not in (expected, expected | {"terminal_outcomes"}):
             raise ValueError("replay snapshot fields do not match this format")
         if type(state["format_version"]) is not int or state["format_version"] != cls.STATE_VERSION:
             raise ValueError("unsupported replay snapshot version")
@@ -323,6 +338,15 @@ class ReplayBuffer:
             if not -1.5 <= reward <= 1.5 or (not done and reward != 0):
                 raise ValueError("invalid replay transition reward")
         result = cls(state["capacity"])
+        outcomes = state.get("terminal_outcomes", {})
+        if not isinstance(outcomes, dict):
+            raise ValueError("invalid replay terminal outcomes")
+        for index, raw in outcomes.items():
+            values = checked_outcomes(raw)
+            if (type(index) is not int or not 0 <= index < size or not state["done"][index]
+                    or numeric["rewards"][index] != .5 * sum(v for _, v in values)):
+                raise ValueError("replay terminal outcomes disagree with stored placement")
+            result._outcomes[index] = values
         result._size = size
         result._rng = rng
         for name in ("states", "next_states", "rewards"):
@@ -369,7 +393,7 @@ class ReplayBuffers:
             raise ValueError("both replay pools must contain their requested batch sizes")
         return self.demo.sample(self.demo_batch_size) + self.non_demo.sample(self.non_demo_batch_size)
 
-    def sample_array_batch(self) -> "ArrayBatch":
+    def sample_array_batch(self, weights=None) -> "ArrayBatch":
         """Return demo then non_demo rows as one contiguous, owned array batch.
 
         This is the training fast path; sample_batch retains the original tuple
@@ -382,8 +406,8 @@ class ReplayBuffers:
         import numpy as np
         from .batches import ArrayBatch
 
-        demo = self.demo.sample_arrays(self.demo_batch_size)
-        non_demo = self.non_demo.sample_arrays(self.non_demo_batch_size)
+        demo = self.demo.sample_arrays(self.demo_batch_size, weights)
+        non_demo = self.non_demo.sample_arrays(self.non_demo_batch_size, weights)
         return ArrayBatch._from_replay(**{
             name: np.concatenate((getattr(demo, name), getattr(non_demo, name)), axis=0)
             for name in ArrayBatch.FIELD_NAMES

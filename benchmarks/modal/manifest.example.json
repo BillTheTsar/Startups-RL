@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "run_id": "comparison-a100-repeat-1",
+  "pair_id": "comparison-1",
+  "repeat": 1,
+  "gpu": "A100-40GB",
+  "seed": 42,
+  "opponent_device": "cpu",
+  "source_revision": "REPLACE_WITH_REVIEWED_40_CHARACTER_COMMIT",
+  "files": {
+    "source/training/continue_training.py": "REPLACE_WITH_SHA256_AND_INVENTORY_ALL_SOURCE_AND_INPUT_FILES",
+    "inputs/checkpoint.pt": "REPLACE_WITH_SHA256",
+    "inputs/archive.sqlite": "REPLACE_WITH_SHA256",
+    "inputs/config.json": "REPLACE_WITH_SHA256"
+  },
+  "checkpoint": "inputs/checkpoint.pt",
+  "archive": "inputs/archive.sqlite",
+  "config": "inputs/config.json",
+  "limits": {
+    "games": 400,
+    "work_seconds": 600,
+    "startup_seconds": 300,
+    "retrieval_seconds": 300,
+    "max_input_bytes": 10737418240,
+    "max_output_bytes": 10737418240,
+    "budget_usd": null
+  },
+  "resources": {
+    "cpu": 2,
+    "memory_mib": 8192
+  },
+  "pricing": {
+    "checked_on": "REPLACE_WITH_DATE_OF_PRICE_CHECK",
+    "gpu_usd_per_second": null,
+    "cpu_usd_per_core_second": null,
+    "memory_usd_per_gib_second": null,
+    "egress_usd_per_gib": null,
+    "overhead_reserve_usd": null
+  },
+  "dependencies": {
+    "python": "3.13",
+    "torch": "2.14.1+cu130",
+    "numpy": "2.5.4",
+    "modal": "REPLACE_WITH_VERIFIED_SDK_VERSION",
+    "torch_index": "https://download.pytorch.org/whl/cu130"
+  }
+}

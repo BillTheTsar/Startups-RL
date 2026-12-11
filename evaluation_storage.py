@@ -81,6 +81,9 @@ def _validate_manifest(manifest: dict) -> tuple[str, ...]:
     for key in ("num_games", "max_actions_per_game"):
         if type(manifest.get(key)) is not int or manifest[key] <= 0:
             raise ArchiveError(f"Invalid manifest {key}")
+    workers = manifest.get("evaluation_workers", 1)
+    if type(workers) is not int or workers < 1:
+        raise ArchiveError("Invalid manifest evaluation_workers")
     try:
         model_ids = tuple(model["model_id"] for model in manifest["models"])
         if (len(model_ids) < 4 or any(not isinstance(item, str) or not item.strip() for item in model_ids)
@@ -116,9 +119,16 @@ def _decode_record(payload: str, number: int, model_ids: tuple[str, ...], max_ac
             raise ValueError("invalid timeout outcome for the saved scoring version")
         if capped and value["action_count"] != max_actions:
             raise ValueError("timeout must end at the configured action cap")
+        moves = value.get("moves", [])
+        if not isinstance(moves, list) or moves and (not capped or len(moves) != value["action_count"]
+                or any(not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) is not int
+                       or not 1 <= pair[0] <= 4 or type(pair[1]) is not int
+                       or not 0 <= pair[1] < evaluation_rules.ActionCodec.ACTION_COUNT for pair in moves)):
+            raise ValueError("invalid diagnostic moves")
         return GameRecord(GamePlan(number, plan["game_seed"], tuple(plan["model_ids"]),
                                    plan["starting_player_id"], plan["deck_seed"], tuple(plan["player_seeds"])),
-                          tuple(value["scores"]), value["action_count"], capped=capped)
+                          tuple(value["scores"]), value["action_count"], capped=capped,
+                          moves=tuple(tuple(pair) for pair in moves))
     except (KeyError, TypeError, ValueError) as error:
         raise ArchiveError(f"Invalid saved game {number}: {error}") from error
 
@@ -149,6 +159,7 @@ class RunArchive:
         self._error: Exception | None = None
         self._closed = False
         self._submitted = 0
+        self._seen = bytearray(self.manifest["num_games"] + 1) if self.manifest.get("evaluation_workers", 1) > 1 else None
         self._thread = Thread(target=self._worker, name="evaluation-archive", daemon=True)
         self._thread.start()
         self._ready.wait()
@@ -167,14 +178,24 @@ class RunArchive:
         self.check()
         if self._closed:
             raise ArchiveError("This archive is closed; runs cannot be resumed or extended")
-        number = self._submitted + 1
-        payload = _json(asdict(record))
+        number = record.plan.game_number
+        if type(number) is not int or not 1 <= number <= self.manifest["num_games"]:
+            raise ArchiveError("Game number outside the requested range")
+        if self._seen is None:
+            if number != self._submitted + 1:
+                raise ArchiveError("Expected consecutive game numbers for serial evaluation")
+        elif self._seen[number]:
+            raise ArchiveError(f"Duplicate game {number}")
+        data = asdict(record)
+        if not record.capped:
+            data.pop("moves")
+        payload = _json(data)
         _decode_record(payload, number, self._model_ids, self.manifest["max_actions_per_game"],
                        self.manifest["evaluation_version"])
-        if number > self.manifest["num_games"]:
-            raise ArchiveError("Game count exceeds the original run target")
         self._queue.put(("game", number, payload))
-        self._submitted = number
+        self._submitted += 1
+        if self._seen is not None:
+            self._seen[number] = 1
         self.check()
 
     def finish(self, status: str, error: dict | None = None) -> None:
@@ -187,7 +208,7 @@ class RunArchive:
         self.check()
 
     def _commit_batch(self, connection, pending, saved, status="running", error=None):
-        count = pending[-1][0] if pending else saved
+        count = saved + len(pending)
         if status == "completed" and count != self.manifest["num_games"]:
             raise ArchiveError("Cannot mark an incomplete run completed")
         now = _utc_now()
@@ -281,7 +302,9 @@ def load_run(directory: Path | str) -> SavedRun:
         model_ids = _validate_manifest(manifest)
         totals = EvaluationAccumulator(model_ids)
         for number, payload in connection.execute("SELECT game_number, record_json FROM games ORDER BY game_number"):
-            if number != totals.completed_games + 1:
+            if not 1 <= number <= manifest["num_games"]:
+                raise ArchiveError("Saved game number outside the requested range")
+            if manifest.get("evaluation_workers", 1) == 1 and number != totals.completed_games + 1:
                 raise ArchiveError("Saved game numbers are not consecutive")
             totals.add(_decode_record(payload, number, model_ids, manifest["max_actions_per_game"],
                                       manifest["evaluation_version"]))

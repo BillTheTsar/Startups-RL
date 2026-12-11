@@ -155,7 +155,7 @@ def create_continuation(
             "best_mean": None, "best_game": None, "games": [], "discarded_attempts": [],
             "evaluations": [], "training_summaries": [], "status": "ready",
             "admissions": [], "refreshes": [], "last_refresh_game": 0,
-            "reward_scheme_start_game": 0,
+            "reward_scheme_start_game": 0, "reward_scheme": settings.training_reward_scheme,
             "weights_root": source.state["weights_root"] if weights_root is None else
                             str(Path(weights_root).resolve()),
             "parent": {
@@ -165,6 +165,7 @@ def create_continuation(
                 "rng_mode": "reseeded" if reseeded else "inherited",
             },
         }
+        state.pop("comparison_id", None)
         instance = TrainingRun._assemble(
             learner, buffers, state, rngs, directory, selected_opponents, progress,
             opponent_device=opponent_device,

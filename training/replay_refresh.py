@@ -14,7 +14,7 @@ import sqlite3
 from .archive import _COLUMNS, _check_archive, _transition
 from .archive_sampling import sample_archive_partition
 from .config import TrainingConfig
-from .dataset import _whole_episodes
+from .dataset import _outcome_column, _whole_episodes
 from .replay import ReplayBuffers, _sample_transitions
 
 
@@ -129,7 +129,7 @@ def refresh_buffers(
                 # Preserve an already-journaled refresh's old behavior exactly,
                 # including its physical replay slots and future batch samples.
                 cursor = connection.execute(
-                    f"SELECT {_COLUMNS} FROM {name} WHERE id <= ? ORDER BY id",
+                    f"SELECT {_COLUMNS}, {_outcome_column(connection, name)} FROM {name} WHERE id <= ? ORDER BY id",
                     (snapshot["partitions"][name]["max_row_id"],),
                 )
                 transitions = _whole_episodes(_transition(row) for row in cursor)

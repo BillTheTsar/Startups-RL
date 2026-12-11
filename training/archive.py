@@ -19,7 +19,7 @@ import struct
 
 from .dataset import (
     LEGACY_REWARD_SCHEME, Partition, _check_episode, _check_metadata, _pack_state,
-    _unpack_mask, _unpack_state,
+    _unpack_mask, _unpack_state, _create_outcome_table, _decode_outcomes, _outcome_column,
 )
 from .rewards import REWARD_SCHEME
 from .transitions import Transition
@@ -148,6 +148,8 @@ def _fingerprint(run_id, block_id, model_fingerprint, episodes, metadata_json) -
             add(_pack_state(item.next_state))
             add(bytes(item.mask))
             add(bytes(item.next_mask))
+            if item.opponent_outcomes is not None:
+                add(json.dumps(item.opponent_outcomes).encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -182,11 +184,12 @@ def _check_archive(connection) -> bool:
 
 
 def _transition(row) -> Transition:
-    state, action_id, reward, next_state, done, mask, next_mask = row
+    state, action_id, reward, next_state, done, mask, next_mask, *labels = row
     if type(done) is not int or done not in (0, 1):
         raise ValueError("invalid stored done value")
     return Transition(_unpack_state(state), action_id, reward, _unpack_state(next_state),
-                      bool(done), _unpack_mask(mask), _unpack_mask(next_mask))
+                      bool(done), _unpack_mask(mask), _unpack_mask(next_mask),
+                      _decode_outcomes(labels[0]) if labels else None)
 
 
 def _check_tails(connection) -> None:
@@ -237,6 +240,7 @@ def _read_block(connection, run_id: str, block_id: int) -> ArchivedEvaluation | 
         raise ValueError("evaluation block episode count does not match its ledger")
     episodes = []
     previous_end = {"demo": 0, "non_demo": 0}
+    columns = {p: _outcome_column(connection, p) for p in previous_end}
     for expected_index, (index, partition, first, last, length) in enumerate(ranges):
         if (type(index) is not int or index != expected_index or partition not in previous_end
                 or any(type(value) is not int for value in (first, last, length))
@@ -245,7 +249,7 @@ def _read_block(connection, run_id: str, block_id: int) -> ArchivedEvaluation | 
         before = connection.execute(f"SELECT done FROM {partition} WHERE id < ? ORDER BY id DESC LIMIT 1", (first,)).fetchone()
         if before is not None and before != (1,):
             raise ValueError("evaluation episode starts inside an earlier episode")
-        records = connection.execute(f"SELECT id, {_COLUMNS} FROM {partition} WHERE id BETWEEN ? AND ? ORDER BY id", (first, last)).fetchall()
+        records = connection.execute(f"SELECT id, {_COLUMNS}, {columns[partition]} FROM {partition} WHERE id BETWEEN ? AND ? ORDER BY id", (first, last)).fetchall()
         if len(records) != length or any(record[0] != first + offset for offset, record in enumerate(records)):
             raise ValueError("evaluation episode row range contains missing records")
         transitions = tuple(_transition(record[1:]) for record in records)
@@ -269,6 +273,9 @@ def _insert_episode(connection, partition: Partition, transitions: tuple[Transit
              int(item.done), bytes(item.mask), bytes(item.next_mask)),
         )
         last = cursor.lastrowid
+        if item.opponent_outcomes is not None:
+            connection.execute("INSERT INTO terminal_outcomes VALUES (?, ?, ?)",
+                               (partition, last, json.dumps(item.opponent_outcomes)))
         if first is None:
             first = last
     return first, last
@@ -309,6 +316,8 @@ def append_evaluation_block(
         _check_tails(connection)
         if not has_ledger:
             _create_ledger(connection)
+        if any(items[-1].opponent_outcomes is not None for _, items in episodes):
+            _create_outcome_table(connection)
         existing = _read_block(connection, run_id, block_id)
         if existing is not None:
             if existing.content_fingerprint != fingerprint:

@@ -35,7 +35,7 @@ def _compact_network(network, batch):
     }
 
 
-def collect_q_monitor(learner, buffers, *, sample_size: int, seed: int) -> dict:
+def collect_q_monitor(learner, buffers, *, sample_size: int, seed: int, weights=None) -> dict:
     """Measure both networks on one balanced, uniformly sampled replay batch.
 
     sample_size is the total requested count. Split it equally between demo and
@@ -69,7 +69,7 @@ def collect_q_monitor(learner, buffers, *, sample_size: int, seed: int) -> dict:
     for name, count in counts.items():
         if count:
             selected = sorted(rng.sample(range(sizes[name]), count))
-            parts.append(getattr(buffers, name).arrays_at(selected))
+            parts.append(getattr(buffers, name).arrays_at(selected, weights))
     batch = ArrayBatch._from_replay(**{
         name: np.concatenate([getattr(part, name) for part in parts]) for name in ArrayBatch.FIELD_NAMES
     })
