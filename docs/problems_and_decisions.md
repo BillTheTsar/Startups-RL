@@ -170,3 +170,61 @@ Each arm adds 4,800 settled games and stops at 14,400. Compare both endpoints an
 At game 14,400, frozen weights improved placement relative to fast updates, while the soft-minimum difference remained uncertain. Continue from that same frozen checkpoint in three arms. Fixed keeps its inherited weights. Slow recomputes once from 5,000 independent midpoint tables at 19,200. Fast recomputes after each regular 1,000-game evaluation every 400 settled games. All three start with identical training state, weights and random streams. Keep training temperature 0.20, evaluation temperature 0.10 and the same 51-rival pool. Slow also has more data per update, so the comparison tests the combined procedure.
 
 Retain exact recoveries and archives at 19,200 and 24,000. After 24,000, compare the three endpoints and both earlier references on 5,000 separate matched tables per model. Report settled placement, soft minimum, caps, and all 51 rival margins with uncertainty for this single training seed. [Experiment guide](../experiments/scalar_reward_cadence/README.md) · [Local progress](../results/training/m3_fixed_slow_fast_14400_24000/dashboard.json) · [Checkpoint checks](../results/training/m3_fixed_slow_fast_14400_24000/preflight.json)
+
+### 11 December — Does the sequence of public events improve weak matchups?
+
+A single snapshot keeps current holdings but loses the order in which players acquired and played cards. Give a GRU the focal seat's own legal observation at setup and after every move. Compare to an otherwise identical GRU that receives only the current frame. Train both from scratch under both DQN and Double DQN, freezing the 14,400-game reward vector, roster and uniform opponent draws. Preserve the 1,000-action cap exclusion. The four planned arms each stop at 24,000 settled games and share 5,000 final tables with the historical reference. The initial design offered two matched replay options. We selected fresh shared M3 traces on 11 December. [Decisions, commands and evaluation protocol](full_history_dqn.md)
+
+**Shared teacher data, 11 December.** Use the same 20,016 audited M3 decisions to seed all four arms. The 64/64 batch mix is common to all four. Each snapshot control projects the same focal prefix to its current frame. The new seed is separate from the smoke data and the historical SQLite archive. Independent replay verified every focal frame, action, mask, outcome and partition. [Archive checksum and counts](../experiments/full_history/shared_archive_v1.json) · [Launch-time checksum check](full_history_dqn.md#commands-and-benchmark-handoff)
+
+### 12 December — The 51 opponents leave out the new GRU players
+
+The expanded M3 run used 3,520 demonstration wins. We selected its 24,000-game DQN snapshot, Double DQN snapshot and Double DQN full-history policies. Use these three frozen opponents alongside the original 51 for **both future training and the benchmark**. DQN full history stays out. Keep the historical roster and its schedules available for reproduction. Each seat gets an independent observation stream, even when duplicate seats share weights.
+
+Keep uniform independent training draws with replacement. Benchmark all policies on one balanced 54-player schedule. When a member plays as the focal policy, label its own encounters and exclude itself from the rival counts and milestone. Keep those tables in placement and the common soft minimum. A distinct challenger has 54 rivals.
+
+The frozen 14,400-game reward vector only covers 51 IDs. Require explicit pool selection and block training before any game or update until the new weights and compatible replay inputs are approved. Evaluation needs no new rewards. [Pool, commands and checks](full_history_dqn.md#current-training-and-benchmark-pool)
+
+### 12 December — Do concentrated rewards leave some opponents too easy to ignore?
+
+The old vector omits three new rivals. Giving them arbitrary weights would also make the experiment hard to interpret. We chose a single 5,000-table calibration with the frozen 14,400 reference against all 54. Keep training temperature 0.20 and the most difficult opponent's base weight at 0.50. Test that base against a second vector that moves each weight 25% of the way to the mean. This preserves mean weight while narrowing differences. Freeze both vectors.
+
+Continue each approved 24,000-game parent for 9,600 settled games under both rewards and two paired continuation seeds. Recompute stored rewards from signed seat outcomes. Keep the original networks, AdamW state, replay order, target update counters and exploration schedule. Checkpoint every 400 settled games. Measure progress every 1,200 on 1,000 attempts. Compare all 12 learners and the three unchanged parents on a shared 5,000-table schedule separate from calibration.
+
+Rank learners by fewest nonpositive margins, then highest worst margin. Require a separate uncertainty check for any all-rivals claim. A top rank alone cannot establish it. [Protocol, commands and evidence](../experiments/full_history/experiment1.md)
+
+The one approved local calibration settled all 5,000 tables. M3 had the lowest reference margin (−0.33574). Its weight falls from 0.50000 to 0.39837 under the blend. The average remains 0.09350. Use the [same verified calibration](../experiments/full_history/experiment1.md#verified-calibration-on-12-december-2026) for both objectives. Keep the existing 51-player file intact for the original runs.
+
+### 14 December 2026 — What survives if the laptop loses contact?
+
+All eight interrupted workers had recorded progress, but the original temporary output volumes were gone when we checked. We counted a recovery only after the production loader reopened the state and its hashes matched the worker's record. For one incomplete download, replaying the saved actions without learning reproduced the original checkpoint byte for byte.
+
+The offline launcher patch and disconnect test keep two independently verifiable checkpoints per worker on a named volume, including after cleanup. Storage survival and continued learning are separate checks. In an offline test a connection error still sent the laptop controller into shutdown. Independent supervision and live verification remain pending.
+
+**Follow-up on 14 December.** The remote supervision candidate puts the stop checks, checkpoint readback and permission for block two on a remote CPU. The laptop arms the trial once after game 24,400. The supervisor waits 60 seconds and can then advance the same learner to 24,800 without another laptop message. A simulated worker finished after the operator process exited. A live disconnect test still needs separate approval. Only a verified checkpoint and independently timed training progress during an actual outage would establish both results.
+
+**15 December 2026. The remote supervisor could create the worker, but training never began.** The first live disconnect trial stopped after the worker waited 120 seconds for its startup signal. The laptop was still online. We closed the attempt without a retry and kept both live questions open. Check whether the supervisor can mount dependencies and signal a small disposable worker before spending on another GPU. Record each operation separately so an early worker exit is visible even if the supervisor is still waiting.
+
+**15 December 2026. Training continued during a real laptop disconnect.** After a separate retry request, we gave the trusted remote controller normal access to Modal's worker command service and kept the learner network-isolated. A synthetic CPU check verified the startup exchange. The live DQN trial completed 400 games and 10,316 updates entirely within the offline interval. Both saved states reopened on Windows. Future Modal runs can use remote supervision and a persistent volume per worker. The existing multi-worker launcher still needs adaptation and a separate test for concurrent workers and supervisor failure.
+
+### 15 December 2026 — How do we finish the interrupted cohort safely?
+
+**Problem.** The original nine depended on the laptop during collection. A progress count alone did not give us a checkpoint. The successful single-worker disconnect test left open what happens when one worker exits early or the supervisor itself fails.
+
+**Decision.** The cloud launcher and recovery plan move supervision and stop checks to Modal. Every worker must prove input access, output access and native recovery before group release. Keep two persistent checkpoint slots per worker, sync every 400 settled games and check the committed bytes independently. Handle exits separately. Require an observed later block on both peers after PPO exits, a deliberate supervisor failure, provider-enforced expiry and a fresh restore that advances another 400 games before clearing the live test.
+
+**Recovery.** Preserve the 33,600-game DQN seed 2 blend and its original 5,000-table result. Six interrupted jobs can resume. The two Double DQN seed 2 jobs restart from their own verified 24,000 parent states. The eight need 82,400 more settled games.
+
+**Live result, 15 December 2026.** Three L4s passed the input, output and initial checkpoint checks. PPO exited at 800. Both peers completed two further blocks. After a deliberate supervisor failure, Modal stopped both parked workers at the provider limit. A new supervisor restored Double DQN at 25,600 and reached 26,000. Windows reopened all eight returned files. The evidence and cost review records the run and cleanup. This complements the earlier physical laptop disconnect.
+
+**Release rule.** Wait for the public dependency builder to show as stopped before private staging. Bind the tested code and original job inputs to the release check. Permit only individually reviewed concurrent work, including its outstanding costs. Use the three closed launches' audited storage bounds while retaining all their transfer, setup and cleanup allowances. Keep the same training settings and dashboard. Recovery advances from this check stay separate from the original experiment. Require fresh authorization, all eight devices and all eight starting states before releasing any production training.
+
+**Production retry, 15 December.** The first supervisor timed out reading the stop flag after restoring all eight jobs. We verified that it never released training and that all eight workers exited. We moved checkpoint file checks off the supervisor's control loop and allowed up to 90 seconds for a stop check. A failed check still blocks progress. The replacement used the same sealed inputs and separate outputs.
+
+**Launch evidence.** Modal released eight L4 workers at 04:16 GMT. By 04:20 every job had saved a new checkpoint with optimizer updates. All eight subsequently completed their remaining games and evaluation.
+
+### 15 December 2026 — Comparing the sixteen completed learners
+
+Twelve paired continuations measured the effect of moving each opponent weight 25% toward the mean. Four full-history actor models compared GRU with Transformer using A2C and PPO. All sixteen faced the same 5,000 final tables. The [aggregate report](../experiments/history_comparison/README.md) preserves final scores separately from the subsequent 30/70 checkpoint analysis.
+
+The [actor study](../experiments/experiment2/README.md) records two numerical settings needed for reproducible recovery. Retain the original seed, roster and evaluation rules when interpreting those runs. Keep early failures separate from the accepted results.

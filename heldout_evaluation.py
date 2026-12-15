@@ -68,9 +68,13 @@ def game_row(record, focal):
     return row
 
 
-def report(directory, plans, rows, focal, ids, names, tau, seed):
+def report(directory, plans, rows, focal, ids, names, tau, seed, *, self_match=None, benchmark=None):
     """Keep all three seat outcomes together when quantifying uncertainty."""
     column = {key: i for i, key in enumerate(ids)}
+    if self_match is not None and self_match not in column:
+        raise ValueError("Self-match must identify a scheduled member")
+    external = np.array([key != self_match for key in ids])
+    rival_count = int(external.sum())
     n, k = len(plans), len(ids)
     scheduled = np.zeros((n, k), dtype=int)
     wins = np.zeros_like(scheduled)
@@ -120,6 +124,9 @@ def report(directory, plans, rows, focal, ids, names, tau, seed):
                            capped_seats=int(missing[j]), above=above, tied=int(count[j])-above-below,
                            below=below, margin=margins[j], caps_all_losses=worst[j],
                            caps_all_wins=best[j], simultaneous_lower_95=lower[j]))
+    if self_match is not None:
+        for row in rivals:
+            row["self_match"] = row["model_id"] == self_match
     rivals.sort(key=lambda row: row["margin"])
     with (directory / "rivals.csv").open("x", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rivals[0]))
@@ -132,21 +139,28 @@ def report(directory, plans, rows, focal, ids, names, tau, seed):
                    historical_timeout_adjusted_placement=float(np.where(capped, TIMEOUT_POINTS, placement).mean()),
                    cap_sensitivity_softmin=[soft_minimum(worst, tau), soft_minimum(best, tau)],
                    bootstrap_seed=seed, bootstrap_replicates=len(samples),
-                   positive=int((margins > 0).sum()), neutral=int((margins == 0).sum()),
-                   negative=int((margins < 0).sum()), positive_simultaneous_lower=int((lower > 0).sum()),
-                   all_rivals_milestone=bool(np.all(lower > 0)))
+                   positive=int((margins[external] > 0).sum()), neutral=int((margins[external] == 0).sum()),
+                   negative=int((margins[external] < 0).sum()),
+                   positive_simultaneous_lower=int((lower[external] > 0).sum()),
+                   all_rivals_milestone=bool(np.all(lower[external] > 0)))
+    if benchmark is not None:
+        summary.update(benchmark=benchmark, rival_denominator=rival_count, self_match_id=self_match)
+    if self_match is not None:
+        summary["self_match"] = next(r for r in rivals if r["self_match"])
     json_file(directory / "summary.json", summary)
     text = [
-        "# Held-out laptop baseline", "",
+        f"# Held-out benchmark {benchmark}" if benchmark else "# Held-out laptop baseline", "",
         f"{n:,} attempts, {summary['settled']:,} settled, {summary['capped']} capped ({capped.mean():.1%}).",
         f"Settled soft minimum {summary['softmin']:+.4f} (95% bootstrap interval {intervals[0][0]:+.4f} to {intervals[0][1]:+.4f}, temperature {tau}).",
         f"Settled mean placement {summary['placement']:+.4f} (95% interval {intervals[1][0]:+.4f} to {intervals[1][1]:+.4f}).",
         f"Mean placement under the historical −1 timeout convention {summary['historical_timeout_adjusted_placement']:+.4f}.",
         f"Counting every unresolved matchup as a loss or a win gives soft minima {soft_minimum(worst,tau):+.4f} to {soft_minimum(best,tau):+.4f}.",
-        "", f"Positive margins against {summary['positive']} of {k} opponents, ties against {summary['neutral']}, negative margins against {summary['negative']}.",
-        f"Simultaneous 95% lower bounds exceed zero for {summary['positive_simultaneous_lower']} of {k}. All-rivals milestone: {summary['all_rivals_milestone']}.",
+        "", f"Positive margins against {summary['positive']} of {rival_count} opponents, ties against {summary['neutral']}, negative margins against {summary['negative']}.",
+        f"Simultaneous 95% lower bounds exceed zero for {summary['positive_simultaneous_lower']} of {rival_count}. All-rivals milestone: {summary['all_rivals_milestone']}.",
+        *([f"Self-match with {self_match} is included in the common schedule, placement and soft minimum. Rival counts and the milestone exclude it."] if self_match else []),
         "", "## How to interpret the numbers", "",
-        "The learner played greedily against the checkpoint's saved pool. Each game's deck, starter and controller seeds were drawn independently of its outcome. The lineup schedule balances exposure across opponents and focal seats. Duplicate opponents are allowed. These scores describe this balanced mix of four-player tables.",
+        ("The focal policy faced the selected frozen roster. " if benchmark else "The learner played greedily against the checkpoint's saved pool. ") +
+        "Each game's deck, starter and controller seeds were drawn independently of its outcome. The lineup schedule balances exposure across opponents and focal seats. Duplicate opponents are allowed. These scores describe this balanced mix of four-player tables.",
         "The approximate intervals resample whole attempts within focal seat 5,000 times. Each resample keeps the other three seats together, including duplicate rivals, but can change rival frequencies. The intervals describe sampling uncertainty and do not correct the soft minimum's sensitivity to noisy matchup estimates.",
         "The milestone uses a separate conservative test. Conditional on the scheduled lineups and independent game draws, we subtract a one-sided Hoeffding allowance for each rival, allowing all appearances of that rival in one game to move together. A Bonferroni correction covers all rivals simultaneously at 95%. Caps are treated as losses only for this lower bound. A recorded cap has no winner or placement.",
         "", "## Per-opponent results", "",
@@ -155,6 +169,8 @@ def report(directory, plans, rows, focal, ids, names, tau, seed):
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in rivals:
+        if r.get("self_match"):
+            r = dict(r, name=r["name"] + " (self-match)")
         text.append(f"| {r['name']} | {r['above']} | {r['tied']} | {r['below']} | {r['capped_seats']} | {r['margin']:+.3f} | {r['caps_all_losses']:+.3f} to {r['caps_all_wins']:+.3f} | {r['simultaneous_lower_95']:+.3f} |")
     (directory / "report.md").write_text("\n".join(text)+"\n", encoding="utf-8")
     return summary

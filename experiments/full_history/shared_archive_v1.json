@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "path": "buffer_data/history_m3_v1.pt",
+  "sha256": "9720936bb3c726f6d476ea16029332b6fba1c398345d8f5622c5d315180ff3e4",
+  "bytes": 108841077,
+  "teacher": "ThresholdPlayer2",
+  "master_seed": 202612112209,
+  "minimum_focal_decisions": 20000,
+  "total_focal_decisions": 20016,
+  "attempts": 825,
+  "settled": 825,
+  "capped": 0,
+  "partitions": {
+    "demo": {
+      "games": 352,
+      "decisions": 8878,
+      "sha256": "2258b61258f171de725cc9ec5dc84d00d7728882ce9d48701d932c4b8192b2a0"
+    },
+    "non_demo": {
+      "games": 473,
+      "decisions": 11138,
+      "sha256": "abeaaceab176b571996919b64372a982ceb708c106d56fea6a8232859144038e"
+    }
+  },
+  "roster": "configs/training_pool_1_21.json",
+  "reward_source_checkpoint_sha256": "ec779763be37078b0e77ccfc0226db68ef63e9d0c6151e0c378606db9504479a",
+  "weights_sha256": "58aba261db6fa9a73c5c36213066996836dd14797a2aa69d37cdc12f272d40cb",
+  "episode_manifest_sha256": "e98050a1a88023cbaa13450b30a647199859cee8fc17a3e0535e866fa57d13f5",
+  "archive_seed_domain": "2**67 + uint64",
+  "worktree_baseline": "1150ea8d6b48c35947a1954c6d03e48225d08a04",
+  "arms": [
+    "dqn_full",
+    "dqn_snapshot",
+    "double_dqn_full",
+    "double_dqn_snapshot"
+  ],
+  "batch": {
+    "demo": 64,
+    "non_demo": 64
+  },
+  "audit_path": "results/archives/history_m3_v1/verification.json"
+}

@@ -1,0 +1,39 @@
+{
+  "experiment": "history-blend-v1",
+  "pool": "training54-v1",
+  "roster_sha256": "a3d7a1710d6d46cbea9638875f46bd47c1953b4a938ed7088df166ba5cd411b1",
+  "source_run": "startups-gru-3520-1212-v1",
+  "parents": ["dqn_snapshot", "double_dqn_snapshot", "double_dqn_full"],
+  "seeds": {"s1": 2026121301, "s2": 2026121302},
+  "uniform_fraction": {"base": 0.0, "blend": 0.25},
+  "calibration": {
+    "reference_sha256": "ec779763be37078b0e77ccfc0226db68ef63e9d0c6151e0c378606db9504479a",
+    "attempts": 5000,
+    "seed": 2026121256,
+    "deck_power": 77,
+    "schedule_sha256": "0549a584626ef221a1149270020f9e99dad36fedd4b894d2941744db4d461766",
+    "temperature": 0.2,
+    "maximum": 0.5
+  },
+  "training": {
+    "start": 24000,
+    "stop": 33600,
+    "deck_power": 78,
+    "checkpoint_every": 400,
+    "progress_every": 1200,
+    "progress_attempts": 1000,
+    "cap": 1000,
+    "first_9600_plan_sha256": {
+      "s1": "30690d51f3cd36b875b1e4597507d89204e770873500ae21285846333a7f0f06",
+      "s2": "0beb13bb886b66c9abfb17cd4b9a60924ae86a322af7f4babb57b6acacba01f4"
+    }
+  },
+  "final": {
+    "attempts": 5000,
+    "seed": 2026121254,
+    "deck_power": 75,
+    "schedule_sha256": "ba2e217048f02e8a3fb36a61c71269b94d28196ee77d141d2548e75347862f00",
+    "temperature": 0.1,
+    "order": ["fewest_nonpositive", "highest_worst_margin"]
+  }
+}

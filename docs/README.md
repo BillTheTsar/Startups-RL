@@ -6,6 +6,14 @@ folder (`D:\Startups`) unless a guide says otherwise.
 
 ## Running and managing training
 
+**Which approaches worked best?** See the [16-run comparison and aggregate scores](../experiments/history_comparison/README.md) and the [GRU and Transformer study](../experiments/experiment2/README.md).
+
+**Which opponents do we train against and benchmark now?** Use [the 54-player history pool](full_history_dqn.md#current-training-and-benchmark-pool). Run `python -m training.history preflight --pool training54-v1 --device cpu` to inspect the base roster and the historical reward file. The old 51-player pool is for historical reproduction.
+
+**How do we continue the three expanded M3 models and test a less concentrated reward?** Run `python -B -m training.history.experiment1 plan` from the project root. It checks the 12 jobs and schedules without starting a game. [Experiment 1](../experiments/full_history/experiment1.md) explains calibration, matched seeds, replay migration, recovery, ranking and the approval gates.
+
+**How do we test whether remembering the whole game helps DQN?** See the [four-arm history experiment](full_history_dqn.md) for the observation stream, shared demonstration options, training commands and matched evaluation.
+
 **How do I start a run with soft-minimum rewards and exploration bursts?** Activate the Startups environment. After approving and copying the [M3 v1 seed archive](buffer_building.md#first-run-teacher-archive), run this from the project root:
 
 ```powershell
